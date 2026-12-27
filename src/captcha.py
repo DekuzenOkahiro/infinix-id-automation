@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 import logging
 import os
 import random
@@ -30,12 +31,14 @@ class SliderCaptchaSolver:
     """Slider puzzle CAPTCHA solver untuk widget slide-verify Infinix."""
 
     LOCAL_CONF_THRESHOLD = 0.80
-    OFFSET_CANDIDATES = [0, 5, -5, 10, -10]
-    CORROBORATION_TOL = 6  # px; cv2 vs dddd dianggap cocok jika selisih <= ini
+    # Offset kecil saja — AI sudah akurat, offset besar merusak.
+    OFFSET_CANDIDATES = [0, 3, -3]
+    CORROBORATION_TOL = 6
 
     def __init__(self, page: Page):
         self.page = page
         self._ocr = ddddocr.DdddOcr(det=False, ocr=False, show_ad=False)
+        self._last_img_hash = None
 
     async def solve(self) -> bool:
         os.makedirs(DEBUG_DIR, exist_ok=True)
@@ -73,6 +76,12 @@ class SliderCaptchaSolver:
                 return False
 
             bg_bytes = await canvas.screenshot()
+
+            # Deteksi gambar duplikat (refresh tidak berfungsi)
+            img_hash = hashlib.md5(bg_bytes).hexdigest()[:12]
+            duplicate = (img_hash == self._last_img_hash)
+            self._last_img_hash = img_hash
+
             gray = cv2.imdecode(
                 np.frombuffer(bg_bytes, np.uint8), cv2.IMREAD_GRAYSCALE
             )
@@ -85,43 +94,53 @@ class SliderCaptchaSolver:
                 with open(debug_path, "wb") as f:
                     f.write(bg_bytes)
                 logger.info(
-                    "Debug screenshot: %s (%d bytes, shape=%s, mean=%.1f, std=%.1f)",
-                    debug_path, len(bg_bytes), gray.shape,
-                    gray.mean(), gray.std(),
+                    "Debug: %s (hash=%s dup=%s mean=%.1f std=%.1f)",
+                    debug_path, img_hash, duplicate, gray.mean(), gray.std(),
                 )
             except Exception as exc:
                 logger.debug("Gagal simpan debug screenshot: %s", exc)
+
+            if duplicate:
+                logger.warning(
+                    "Puzzle SAMA dengan attempt sebelumnya (hash=%s) — "
+                    "refresh ikon kemungkinan tidak bekerja. Coba reload.",
+                    img_hash,
+                )
+                await self._hard_refresh()
+                continue
 
             original_width = gray.shape[1]
             display_scale = bg_box["width"] / original_width
 
             hole_x, piece_x, confidence = self._detect_hole_and_piece(gray)
 
+            # === STRATEGI BARU ===
+            # Hanya pakai lokal kalau confidence >= 0.80.
+            # Kalau di bawah itu, LANGSUNG AI. Jangan pernah
+            # pakai local-fallback karena terbukti bias.
             source = "local"
             drag_px = None
 
             if (
-                hole_x is None
-                or piece_x is None
-                or confidence < self.LOCAL_CONF_THRESHOLD
+                hole_x is not None
+                and piece_x is not None
+                and confidence >= self.LOCAL_CONF_THRESHOLD
             ):
+                drag_px = hole_x - piece_x
+                source = "local"
+            else:
                 logger.info(
-                    "Local kurang yakin (hole=%s piece=%s conf=%.2f), coba AI...",
+                    "Local conf rendah (hole=%s piece=%s conf=%.2f), "
+                    "pakai AI (tidak ada local-fallback).",
                     hole_x, piece_x, confidence,
                 )
                 ai_dist = await self._ai_detect_drag_distance(bg_bytes)
-                if ai_dist is not None:
-                    drag_px = ai_dist
-                    source = "ai"
-                elif hole_x is not None and piece_x is not None:
-                    drag_px = hole_x - piece_x
-                    source = "local-fallback"
-                else:
-                    logger.warning("Local & AI gagal, refresh CAPTCHA.")
+                if ai_dist is None:
+                    logger.warning("AI gagal, refresh CAPTCHA.")
                     await self._refresh_captcha()
                     continue
-            else:
-                drag_px = hole_x - piece_x
+                drag_px = ai_dist
+                source = "ai"
 
             offset = self.OFFSET_CANDIDATES[
                 (attempt - 1) % len(self.OFFSET_CANDIDATES)
@@ -165,15 +184,12 @@ class SliderCaptchaSolver:
         try:
             dist = ask_slider_distance_gemini(tmp_path)
             if dist is None:
-                logger.warning("AI tidak mengembalikan jarak valid.")
                 return None
             dist = int(dist)
 
             if dist < AI_MIN_DIST or dist > AI_MAX_DIST:
                 logger.warning(
-                    "AI mengembalikan jarak di luar batas wajar: %d px "
-                    "(range %d-%d). Kemungkinan screenshot tidak valid — "
-                    "abaikan hasil AI.",
+                    "AI jarak di luar batas wajar: %d px (range %d-%d). Abaikan.",
                     dist, AI_MIN_DIST, AI_MAX_DIST,
                 )
                 return None
@@ -192,26 +208,6 @@ class SliderCaptchaSolver:
     # ==================== Pencarian elemen ====================
 
     async def _find_canvas(self):
-        try:
-            all_c = self.page.locator("canvas")
-            total = await all_c.count()
-            if total > 0:
-                logger.info("Total canvas di halaman: %d", total)
-                for i in range(total):
-                    c = all_c.nth(i)
-                    try:
-                        vis = await c.is_visible()
-                        box = await c.bounding_box() if vis else None
-                        cls = await c.get_attribute("class") or ""
-                        logger.info(
-                            "  canvas[%d]: visible=%s box=%s class=%r",
-                            i, vis, box, cls[:60],
-                        )
-                    except Exception:
-                        pass
-        except Exception:
-            pass
-
         selectors = [
             "canvas.slide-verify-block",
             "canvas",
@@ -231,13 +227,7 @@ class SliderCaptchaSolver:
                 continue
         return None
 
-    async def _wait_canvas_ready(self, canvas, timeout_ms: int = 3000) -> None:
-        """
-        Tunggu Canvas punya konten visual.
-        Cukup cek jumlah warna unik > 50 — puzzle selalu punya ratusan warna,
-        sedangkan canvas kosong < 10. Kriteria absolut dark/bright dihapus
-        karena puzzle style berbeda-beda (background bisa terang atau gelap).
-        """
+    async def _wait_canvas_ready(self, canvas, timeout_ms: int = 4000) -> None:
         loop = asyncio.get_event_loop()
         deadline = loop.time() + timeout_ms / 1000
         while loop.time() < deadline:
@@ -272,8 +262,7 @@ class SliderCaptchaSolver:
             await self.page.wait_for_timeout(200)
 
         logger.warning(
-            "Canvas belum siap setelah %d ms, lanjut saja (screenshot tetap dipakai)",
-            timeout_ms,
+            "Canvas belum siap setelah %d ms, lanjut saja.", timeout_ms
         )
 
     async def _find_knob(self):
@@ -291,18 +280,31 @@ class SliderCaptchaSolver:
         return None
 
     async def _refresh_captcha(self) -> None:
+        """Klik ikon refresh. Kalau tidak berubah, tunggu."""
         try:
             refresh = self.page.locator(".slide-verify-refresh-icon").first
             if await refresh.count() > 0 and await refresh.is_visible():
                 await refresh.click()
                 logger.info("CAPTCHA di-refresh via ikon.")
-                await asyncio.sleep(1.8)
+                await asyncio.sleep(2.0)
                 return
         except Exception as e:
             logger.debug("Refresh ikon gagal: %s", e)
 
         logger.info("Menunggu auto-refresh CAPTCHA...")
-        await asyncio.sleep(2.0)
+        await asyncio.sleep(2.5)
+
+    async def _hard_refresh(self) -> None:
+        """Reload halaman sebagai fallback kalau ikon refresh tidak bekerja."""
+        logger.warning("Hard refresh: reload halaman untuk dapat CAPTCHA baru.")
+        try:
+            await self.page.reload(wait_until="networkidle")
+            await asyncio.sleep(2.0)
+            # Setelah reload, tombol Get Code dan modal harus diklik ulang.
+            # Tidak mungkin karena kita di dalam flow -- jadi ini hanya
+            # untuk kasus di mana halaman sudah reload sendiri.
+        except Exception as e:
+            logger.error("Hard refresh gagal: %s", e)
 
     # ==================== Deteksi ====================
 
@@ -437,7 +439,6 @@ class SliderCaptchaSolver:
             return None, 0.0
 
     def _find_hole_via_ddddocr(self, gray, piece_template, piece_x):
-        """Return koordinat mentah ddddocr (biasanya titik tengah gap)."""
         h, w = gray.shape[:2]
         ph, pw = piece_template.shape[:2]
 
