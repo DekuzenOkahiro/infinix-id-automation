@@ -16,7 +16,7 @@ INFINIX_HOME_URL = os.getenv(
 )
 
 # --- Akun ---
-DEFAULT_PASSWORD = os.getenv("DEFAULT_PASSWORD", "Ndflasher@_")
+DEFAULT_PASSWORD = os.getenv("DEFAULT_PASSWORD", "GantiDenganPasswordKuat123!")
 OUTPUT_FILE = BASE_DIR / os.getenv("OUTPUT_FILE", "accounts.csv")
 
 # --- Browser ---
