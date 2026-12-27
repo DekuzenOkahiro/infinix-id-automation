@@ -11,7 +11,8 @@ def parse_args() -> argparse.Namespace:
         description="Otomatisasi registrasi akun Infinix ID + set password"
     )
     parser.add_argument(
-        "-n", "--count",
+        "-n",
+        "--count",
         type=int,
         default=1,
         help="Jumlah akun yang akan diregistrasi (default: 1)",
