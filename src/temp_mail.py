@@ -26,14 +26,12 @@ class TempMailHelper:
         await self.page.goto(TEMP_MAIL_URL, wait_until="networkidle")
         await self.page.wait_for_timeout(2000)
 
-        # Coba beberapa selector umum temp-mail.io
         selectors = [
             "#email",
-            'input[readonly]',
+            "input[readonly]",
             '[data-qa="email"]',
             'input[type="text"]',
         ]
-
         email = ""
         for sel in selectors:
             loc = self.page.locator(sel).first
@@ -51,7 +49,9 @@ class TempMailHelper:
                         email = m.group(0)
                         break
                 except Error as exc:
-                    logger.debug("Gagal membaca teks dari selector %s: %s", sel, exc)
+                    logger.debug(
+                        "Gagal membaca teks dari selector %s: %s", sel, exc
+                    )
 
         if not email:
             body = await self.page.locator("body").inner_text()
@@ -73,11 +73,9 @@ class TempMailHelper:
             await self.page.reload(wait_until="networkidle")
             await asyncio.sleep(1)
 
-            # Cari subjek email
             subject = self.page.locator(
                 'text="Registration Verification Code"'
             ).first
-
             if await subject.count() > 0:
                 await subject.click()
                 await self.page.wait_for_load_state("networkidle")
@@ -85,18 +83,18 @@ class TempMailHelper:
 
                 body = await self.page.locator("body").inner_text()
 
-                # Ekstrak 4 digit OTP (contoh: 6194)
-                # Hindari tahun seperti 2026 dengan prioritas teks setelah "code is:"
                 m = re.search(r"code is:\s*(\d{4})", body, re.IGNORECASE)
                 if not m:
                     m = re.search(r"\b(\d{4})\b", body)
-
                 if m:
                     otp = m.group(1)
                     logger.info("OTP ditemukan: %s", otp)
                     return otp
 
-            logger.info("Email belum masuk, cek ulang dalam %ss...", EMAIL_POLL_INTERVAL)
+            logger.info(
+                "Email belum masuk, cek ulang dalam %ss...",
+                EMAIL_POLL_INTERVAL,
+            )
             await asyncio.sleep(EMAIL_POLL_INTERVAL)
 
         raise TimeoutError("Timeout menunggu OTP dari temp-mail")
