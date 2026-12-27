@@ -19,23 +19,26 @@ if _KEY:
     except Exception as exc:
         logger.warning("Gagal inisialisasi Gemini client: %s", exc)
 
-# Model ID diperbarui: gemini-2.5-flash sudah tidak tersedia untuk user baru.
+# Model ID pengganti — gemini-2.5-flash sudah di-retire untuk user baru.
 _MODEL_CANDIDATES = [
     os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite"),
     "gemini-3.5-flash-lite",
     "gemini-3.6-flash",
 ]
 
+# Prompt diperketat: sebut lebar gambar & range jawaban + instruksi -1
+# jika gambar tidak valid → cegah halusinasi angka seperti 679 px.
 _PROMPT = (
     "This image is a slider puzzle CAPTCHA. "
+    "The image is small — usually 260 to 340 pixels wide. "
     "On the left side there is a small puzzle piece (an irregular cut-out shape). "
     "Somewhere to the right there is a dark gap/hole of the same shape "
     "where the piece is supposed to fit. "
     "Estimate the horizontal distance in pixels from the LEFT edge of "
     "the puzzle piece to the LEFT edge of the gap. "
-    "The movement is horizontal only. Return ONLY a single integer. "
-    "No units, no explanation, no extra text. "
-    "If unsure, give your best estimate."
+    "The answer MUST be a number between 15 and 280. "
+    "If you cannot see both the piece and the gap clearly, return -1. "
+    "Return ONLY a single integer, no units, no explanation."
 )
 
 
@@ -45,7 +48,7 @@ def _encode(image_path: str) -> str:
 
 
 def ask_slider_distance_gemini(image_path: str, model: str | None = None) -> int | None:
-    """Kembalikan jarak drag dalam piksel (koordinat screenshot), atau None."""
+    """Kembalikan jarak drag (px, koordinat screenshot), atau None jika invalid."""
     if _CLIENT is None:
         logger.warning("Gemini client tidak tersedia (API key kosong/invalid).")
         return None
@@ -70,14 +73,19 @@ def ask_slider_distance_gemini(image_path: str, model: str | None = None) -> int
                 ],
                 config=types.GenerateContentConfig(
                     temperature=0,
-                    max_output_tokens=200,  # dinaikkan agar tidak terpotong token thinking
-                    # JANGAN set thinking_budget=0 untuk Gemini 3.x (400 INVALID_ARGUMENT)
+                    max_output_tokens=200,
                 ),
             )
             text = (resp.text or "").strip()
             match = re.search(r"-?\d+", text)
             if match:
-                return int(match.group(0))
+                val = int(match.group(0))
+                if val < 0:
+                    logger.warning(
+                        "Model %s melihat gambar tidak valid (return %d).", m, val
+                    )
+                    return None
+                return val
             logger.warning("Model %s mengembalikan teks non-angka: %r", m, text)
         except Exception as exc:
             logger.warning("Gemini model %s gagal: %s", m, exc)
