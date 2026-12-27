@@ -31,7 +31,7 @@ class SliderCaptchaSolver:
     """Slider puzzle CAPTCHA solver untuk widget slide-verify Infinix."""
 
     LOCAL_CONF_THRESHOLD = 0.50
-    OFFSET_CANDIDATES = [0, 3, -3]
+    OFFSET_CANDIDATES = [0, -15, 15, -25, 25, -10, 10, -20]
     CORROBORATION_TOL = 6
     LOCAL_AI_AGREE_TOL = 10
 
@@ -114,6 +114,7 @@ class SliderCaptchaSolver:
 
             hole_x, piece_x, confidence = self._detect_hole_and_piece(gray)
 
+            # Kumpulkan kandidat lokal (jika ada)
             local_dist = None
             if (
                 hole_x is not None
@@ -126,47 +127,33 @@ class SliderCaptchaSolver:
                     hole_x, piece_x, confidence, local_dist,
                 )
 
-            source = "local"
+            # SELALU tanya AI — tidak ada shortcut local-high.
+            logger.info(
+                "Konsultasi AI (lokal=%s conf=%.2f)...",
+                local_dist, confidence,
+            )
+            ai_dist = await self._ai_detect_drag_distance(bg_bytes)
+
+            source = None
             drag_px = None
 
-            if local_dist is not None and confidence >= 0.80:
-                drag_px = local_dist
-                source = "local-high"
-            else:
-                logger.info(
-                    "Konsultasi AI (lokal=%s conf=%.2f)...",
-                    local_dist, confidence,
-                )
-                ai_dist = await self._ai_detect_drag_distance(bg_bytes)
-                if ai_dist is None:
-                    if local_dist is not None:
-                        drag_px = local_dist
-                        source = "local-fallback"
-                        logger.warning(
-                            "AI gagal, pakai lokal %d px", local_dist
-                        )
-                    else:
-                        logger.warning("Lokal & AI gagal, refresh CAPTCHA.")
-                        await self._refresh_captcha()
-                        continue
-                elif (
-                    local_dist is not None
-                    and abs(local_dist - ai_dist) <= self.LOCAL_AI_AGREE_TOL
-                ):
+            if ai_dist is None:
+                if local_dist is not None:
                     drag_px = local_dist
-                    source = "agree"
-                    logger.info(
-                        "Lokal (%d) & AI (%d) sepakat (selisih %d px) → pakai lokal",
-                        local_dist, ai_dist, abs(local_dist - ai_dist),
-                    )
+                    source = "local-fallback"
+                    logger.warning("AI gagal, pakai lokal %d px", local_dist)
                 else:
-                    drag_px = ai_dist
-                    source = "ai"
-                    if local_dist is not None:
-                        logger.info(
-                            "Lokal (%d) vs AI (%d) tidak sepakat (selisih %d) → pakai AI",
-                            local_dist, ai_dist, abs(local_dist - ai_dist),
-                        )
+                    logger.warning("Lokal & AI gagal, refresh CAPTCHA.")
+                    await self._refresh_captcha()
+                    continue
+            else:
+                drag_px = ai_dist
+                source = "ai"
+                if local_dist is not None:
+                    logger.info(
+                        "AI (%d) vs Lokal (%d) — selisih %d px, pakai AI",
+                        ai_dist, local_dist, abs(local_dist - ai_dist),
+                    )
 
             offset = self.OFFSET_CANDIDATES[
                 (attempt - 1) % len(self.OFFSET_CANDIDATES)
@@ -233,33 +220,33 @@ class SliderCaptchaSolver:
     # ==================== Pencarian elemen ====================
 
     async def _find_canvas(self):
-    """
-    Cari canvas yang benar-benar berisi puzzle.
-    Prioritas: class 'slide-verify-block' (canvas puzzle), bukan canvas background.
-    """
-    selectors = [
-        "canvas.slide-verify-block",  # PRIORITAS 1: canvas puzzle
-        '[class*="slide-verify"] canvas',
-        "canvas",
-    ]
-    for sel in selectors:
-        loc = self.page.locator(sel).first
-        if await loc.count() == 0:
-            continue
-        try:
-            if not await loc.is_visible():
+        """
+        Cari canvas yang benar-benar berisi puzzle.
+        Prioritas: class 'slide-verify-block' (canvas puzzle).
+        """
+        selectors = [
+            "canvas.slide-verify-block",
+            '[class*="slide-verify"] canvas',
+            "canvas",
+        ]
+        for sel in selectors:
+            loc = self.page.locator(sel).first
+            if await loc.count() == 0:
                 continue
-            box = await loc.bounding_box()
-            if box and box["width"] > 100 and box["height"] > 50:
-                cls = await loc.get_attribute("class") or ""
-                logger.info(
-                    "Canvas dipilih: selector=%r class=%r box=%s",
-                    sel, cls[:60], box,
-                )
-                return loc
-        except Exception:
-            continue
-    return None
+            try:
+                if not await loc.is_visible():
+                    continue
+                box = await loc.bounding_box()
+                if box and box["width"] > 100 and box["height"] > 50:
+                    cls = await loc.get_attribute("class") or ""
+                    logger.info(
+                        "Canvas dipilih: selector=%r class=%r box=%s",
+                        sel, cls[:60], box,
+                    )
+                    return loc
+            except Exception:
+                continue
+        return None
 
     async def _wait_canvas_ready(self, canvas, timeout_ms: int = 8000) -> None:
         """
