@@ -99,13 +99,11 @@ class SliderCaptchaSolver:
             except Exception as exc:
                 logger.debug("Gagal simpan debug screenshot: %s", exc)
 
-            # Duplicate tidak mematikan flow — hanya catat, tetap coba
-            # refresh supaya dapat puzzle baru di attempt berikutnya.
             if duplicate:
                 logger.warning(
                     "Puzzle SAMA dengan attempt sebelumnya (hash=%s) — "
                     "refresh ikon kemungkinan tidak berfungsi. "
-                    "Coba refresh biasa, tanpa reload halaman.",
+                    "Refresh biasa, tanpa reload halaman.",
                     img_hash,
                 )
                 await self._refresh_captcha()
@@ -209,7 +207,7 @@ class SliderCaptchaSolver:
             tmp_path = tmp.name
 
         try:
-            dist = ask_slider_distance_gemini(tmp_path, samples=2)
+            dist = ask_slider_distance_gemini(tmp_path, samples=1)
             if dist is None:
                 return None
             dist = int(dist)
@@ -221,7 +219,7 @@ class SliderCaptchaSolver:
                 )
                 return None
 
-            logger.info("Jarak dari AI (median): %d px", dist)
+            logger.info("Jarak dari AI: %d px", dist)
             return dist
         except Exception as e:
             logger.error("Exception AI: %s", e)
@@ -235,61 +233,99 @@ class SliderCaptchaSolver:
     # ==================== Pencarian elemen ====================
 
     async def _find_canvas(self):
-        selectors = [
-            "canvas.slide-verify-block",
-            "canvas",
-            '[class*="slide-verify"] canvas',
-        ]
-        for sel in selectors:
-            loc = self.page.locator(sel).first
-            if await loc.count() == 0:
+    """
+    Cari canvas yang benar-benar berisi puzzle.
+    Prioritas: class 'slide-verify-block' (canvas puzzle), bukan canvas background.
+    """
+    selectors = [
+        "canvas.slide-verify-block",  # PRIORITAS 1: canvas puzzle
+        '[class*="slide-verify"] canvas',
+        "canvas",
+    ]
+    for sel in selectors:
+        loc = self.page.locator(sel).first
+        if await loc.count() == 0:
+            continue
+        try:
+            if not await loc.is_visible():
                 continue
-            try:
-                if not await loc.is_visible():
-                    continue
-                box = await loc.bounding_box()
-                if box and box["width"] > 100 and box["height"] > 50:
-                    return loc
-            except Exception:
-                continue
-        return None
+            box = await loc.bounding_box()
+            if box and box["width"] > 100 and box["height"] > 50:
+                cls = await loc.get_attribute("class") or ""
+                logger.info(
+                    "Canvas dipilih: selector=%r class=%r box=%s",
+                    sel, cls[:60], box,
+                )
+                return loc
+        except Exception:
+            continue
+    return None
 
-    async def _wait_canvas_ready(self, canvas, timeout_ms: int = 2500) -> None:
+    async def _wait_canvas_ready(self, canvas, timeout_ms: int = 8000) -> None:
+        """
+        Tunggu Canvas punya konten visual yang valid.
+        Kriteria: std luminance > 25 DAN ada piksel gelap ATAU terang.
+        Canvas kosong: std < 5. Puzzle valid: std 30-50.
+        """
         loop = asyncio.get_event_loop()
         deadline = loop.time() + timeout_ms / 1000
+        last_stats = None
+
         while loop.time() < deadline:
             try:
-                unique = await canvas.evaluate(
+                stats = await canvas.evaluate(
                     """c => {
                         try {
                             const ctx = c.getContext('2d');
                             const d = ctx.getImageData(0, 0, c.width, c.height).data;
-                            const bucket = new Set();
+                            let sum = 0, sumSq = 0, n = 0;
+                            let dark = 0, bright = 0;
                             for (let i = 0; i < d.length; i += 400) {
                                 const r = d[i], g = d[i+1], b = d[i+2];
-                                bucket.add((r>>4)<<8 | (g>>4)<<4 | (b>>4));
-                                if (bucket.size > 60) return 60;
+                                const lum = 0.299*r + 0.587*g + 0.114*b;
+                                sum += lum;
+                                sumSq += lum * lum;
+                                if (lum < 80) dark++;
+                                if (lum > 150) bright++;
+                                n++;
                             }
-                            return bucket.size;
-                        } catch (e) { return -1; }
+                            const mean = sum / n;
+                            const variance = (sumSq / n) - (mean * mean);
+                            const std = Math.sqrt(Math.max(0, variance));
+                            return {
+                                mean: mean,
+                                std: std,
+                                darkRatio: dark / n,
+                                brightRatio: bright / n,
+                            };
+                        } catch (e) { return {std: -1}; }
                     }"""
                 )
             except Exception:
                 await self.page.wait_for_timeout(1500)
                 return
 
-            if unique == -1:
+            last_stats = stats
+            if stats.get("std", -1) == -1:
                 await self.page.wait_for_timeout(1500)
                 return
 
-            if unique >= 30:
-                logger.info("Canvas ready: unique=%d", unique)
+            std = stats.get("std", 0)
+            dark = stats.get("darkRatio", 0)
+            bright = stats.get("brightRatio", 0)
+
+            if std > 25 and (dark > 0.01 or bright > 0.01):
+                logger.info(
+                    "Canvas ready: mean=%.1f std=%.1f dark=%.2f bright=%.2f",
+                    stats["mean"], std, dark, bright,
+                )
                 return
 
             await self.page.wait_for_timeout(200)
 
         logger.warning(
-            "Canvas belum siap setelah %d ms, lanjut saja.", timeout_ms
+            "Canvas belum siap setelah %d ms, stats terakhir: %s",
+            timeout_ms, last_stats,
         )
 
     async def _find_knob(self):
