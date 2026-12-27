@@ -21,6 +21,10 @@ except Exception as _exc:  # noqa
 
 logger = logging.getLogger("captcha")
 
+DEBUG_DIR = "/tmp/captcha_debug"
+AI_MIN_DIST = 15
+AI_MAX_DIST = 280
+
 
 class SliderCaptchaSolver:
     """Slider puzzle CAPTCHA solver untuk widget slide-verify Infinix."""
@@ -34,6 +38,8 @@ class SliderCaptchaSolver:
         self._ocr = ddddocr.DdddOcr(det=False, ocr=False, show_ad=False)
 
     async def solve(self) -> bool:
+        os.makedirs(DEBUG_DIR, exist_ok=True)
+
         for attempt in range(1, SLIDER_MAX_ATTEMPTS + 1):
             logger.info("=== CAPTCHA attempt %d/%d ===", attempt, SLIDER_MAX_ATTEMPTS)
 
@@ -73,6 +79,19 @@ class SliderCaptchaSolver:
             if gray is None:
                 logger.error("Gagal decode gambar CAPTCHA.")
                 return False
+
+            # Simpan debug screenshot untuk diagnosis
+            debug_path = f"{DEBUG_DIR}/attempt{attempt}.png"
+            try:
+                with open(debug_path, "wb") as f:
+                    f.write(bg_bytes)
+                logger.info(
+                    "Debug screenshot: %s (%d bytes, shape=%s, mean=%.1f, std=%.1f)",
+                    debug_path, len(bg_bytes), gray.shape,
+                    gray.mean(), gray.std(),
+                )
+            except Exception as exc:
+                logger.debug("Gagal simpan debug screenshot: %s", exc)
 
             original_width = gray.shape[1]
             display_scale = bg_box["width"] / original_width
@@ -150,8 +169,20 @@ class SliderCaptchaSolver:
                 logger.warning("AI tidak mengembalikan jarak valid.")
                 return None
             dist = int(dist)
+
+            # Clamp: tolak angka mustahil (mis. 679 px) yang menandakan
+            # screenshot rusak / AI berhalusinasi.
+            if dist < AI_MIN_DIST or dist > AI_MAX_DIST:
+                logger.warning(
+                    "AI mengembalikan jarak di luar batas wajar: %d px "
+                    "(range %d-%d). Kemungkinan screenshot tidak valid — "
+                    "abaikan hasil AI.",
+                    dist, AI_MIN_DIST, AI_MAX_DIST,
+                )
+                return None
+
             logger.info("Jarak dari AI: %d px", dist)
-            return max(dist, 15)
+            return dist
         except Exception as e:
             logger.error("Exception AI: %s", e)
             return None
@@ -164,6 +195,27 @@ class SliderCaptchaSolver:
     # ==================== Pencarian elemen ====================
 
     async def _find_canvas(self):
+        # Log semua canvas untuk diagnosis (slide-verify kadang punya 2 canvas)
+        try:
+            all_c = self.page.locator("canvas")
+            total = await all_c.count()
+            if total > 0:
+                logger.info("Total canvas di halaman: %d", total)
+                for i in range(total):
+                    c = all_c.nth(i)
+                    try:
+                        vis = await c.is_visible()
+                        box = await c.bounding_box() if vis else None
+                        cls = await c.get_attribute("class") or ""
+                        logger.info(
+                            "  canvas[%d]: visible=%s box=%s class=%r",
+                            i, vis, box, cls[:60],
+                        )
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+
         selectors = [
             "canvas.slide-verify-block",
             "canvas",
@@ -183,34 +235,56 @@ class SliderCaptchaSolver:
                 continue
         return None
 
-    async def _wait_canvas_ready(self, canvas, timeout_ms: int = 4000) -> None:
+    async def _wait_canvas_ready(self, canvas, timeout_ms: int = 6000) -> None:
+        """Tunggu Canvas punya konten visual yang layak untuk dideteksi."""
         loop = asyncio.get_event_loop()
         deadline = loop.time() + timeout_ms / 1000
         while loop.time() < deadline:
             try:
-                unique = await canvas.evaluate(
+                stats = await canvas.evaluate(
                     """c => {
                         try {
                             const ctx = c.getContext('2d');
                             const d = ctx.getImageData(0, 0, c.width, c.height).data;
-                            const s = new Set();
-                            for (let i = 0; i < d.length; i += 500) {
-                                s.add(d[i]);
-                                if (s.size > 10) break;
+                            let dark = 0, bright = 0, total = 0;
+                            const bucket = new Set();
+                            for (let i = 0; i < d.length; i += 400) {
+                                const r = d[i], g = d[i+1], b = d[i+2];
+                                const lum = 0.299*r + 0.587*g + 0.114*b;
+                                if (lum < 60) dark++;
+                                else if (lum > 180) bright++;
+                                bucket.add((r>>4)<<8 | (g>>4)<<4 | (b>>4));
+                                total++;
                             }
-                            return s.size;
-                        } catch (e) { return -1; }
+                            return {
+                                unique: bucket.size,
+                                darkRatio: dark/total,
+                                brightRatio: bright/total,
+                            };
+                        } catch (e) { return {unique: -1}; }
                     }"""
                 )
             except Exception:
-                unique = -1
+                stats = {"unique": -1}
 
-            if unique == -1:
-                await self.page.wait_for_timeout(1200)
+            if stats.get("unique") == -1:
+                await self.page.wait_for_timeout(1500)
                 return
-            if unique and unique > 5:
+
+            if (
+                stats.get("unique", 0) > 40
+                and stats.get("darkRatio", 0) > 0.05
+                and stats.get("brightRatio", 0) > 0.15
+            ):
+                logger.info(
+                    "Canvas ready: unique=%d dark=%.2f bright=%.2f",
+                    stats["unique"], stats["darkRatio"], stats["brightRatio"],
+                )
                 return
+
             await self.page.wait_for_timeout(250)
+
+        logger.warning("Canvas belum siap setelah %d ms", timeout_ms)
 
     async def _find_knob(self):
         knob = self.page.locator(".slide-verify-slider-mask-item").first
@@ -436,7 +510,7 @@ class SliderCaptchaSolver:
             )
             await asyncio.sleep(random.uniform(0.006, 0.014))
 
-        # Fase 2: "valley hesitation" — jeda kecil di titik balik
+        # Fase 2: valley hesitation — jeda kecil di titik balik
         await asyncio.sleep(random.uniform(0.10, 0.22))
         for _ in range(random.randint(1, 3)):
             await self.page.mouse.move(
