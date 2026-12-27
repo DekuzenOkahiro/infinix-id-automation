@@ -2,7 +2,7 @@ import asyncio
 import logging
 import re
 import time
-from playwright.async_api import Page, TimeoutError as PlaywrightTimeoutError
+from playwright.async_api import Page
 
 from .config import (
     EMAIL_POLL_INTERVAL,
