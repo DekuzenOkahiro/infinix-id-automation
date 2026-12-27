@@ -80,7 +80,6 @@ class SliderCaptchaSolver:
                 logger.error("Gagal decode gambar CAPTCHA.")
                 return False
 
-            # Simpan debug screenshot untuk diagnosis
             debug_path = f"{DEBUG_DIR}/attempt{attempt}.png"
             try:
                 with open(debug_path, "wb") as f:
@@ -170,8 +169,6 @@ class SliderCaptchaSolver:
                 return None
             dist = int(dist)
 
-            # Clamp: tolak angka mustahil (mis. 679 px) yang menandakan
-            # screenshot rusak / AI berhalusinasi.
             if dist < AI_MIN_DIST or dist > AI_MAX_DIST:
                 logger.warning(
                     "AI mengembalikan jarak di luar batas wajar: %d px "
@@ -195,7 +192,6 @@ class SliderCaptchaSolver:
     # ==================== Pencarian elemen ====================
 
     async def _find_canvas(self):
-        # Log semua canvas untuk diagnosis (slide-verify kadang punya 2 canvas)
         try:
             all_c = self.page.locator("canvas")
             total = await all_c.count()
@@ -235,56 +231,50 @@ class SliderCaptchaSolver:
                 continue
         return None
 
-    async def _wait_canvas_ready(self, canvas, timeout_ms: int = 6000) -> None:
-        """Tunggu Canvas punya konten visual yang layak untuk dideteksi."""
+    async def _wait_canvas_ready(self, canvas, timeout_ms: int = 3000) -> None:
+        """
+        Tunggu Canvas punya konten visual.
+        Cukup cek jumlah warna unik > 50 — puzzle selalu punya ratusan warna,
+        sedangkan canvas kosong < 10. Kriteria absolut dark/bright dihapus
+        karena puzzle style berbeda-beda (background bisa terang atau gelap).
+        """
         loop = asyncio.get_event_loop()
         deadline = loop.time() + timeout_ms / 1000
         while loop.time() < deadline:
             try:
-                stats = await canvas.evaluate(
+                unique = await canvas.evaluate(
                     """c => {
                         try {
                             const ctx = c.getContext('2d');
                             const d = ctx.getImageData(0, 0, c.width, c.height).data;
-                            let dark = 0, bright = 0, total = 0;
                             const bucket = new Set();
                             for (let i = 0; i < d.length; i += 400) {
                                 const r = d[i], g = d[i+1], b = d[i+2];
-                                const lum = 0.299*r + 0.587*g + 0.114*b;
-                                if (lum < 60) dark++;
-                                else if (lum > 180) bright++;
                                 bucket.add((r>>4)<<8 | (g>>4)<<4 | (b>>4));
-                                total++;
+                                if (bucket.size > 60) return 60;
                             }
-                            return {
-                                unique: bucket.size,
-                                darkRatio: dark/total,
-                                brightRatio: bright/total,
-                            };
-                        } catch (e) { return {unique: -1}; }
+                            return bucket.size;
+                        } catch (e) { return -1; }
                     }"""
                 )
             except Exception:
-                stats = {"unique": -1}
-
-            if stats.get("unique") == -1:
                 await self.page.wait_for_timeout(1500)
                 return
 
-            if (
-                stats.get("unique", 0) > 40
-                and stats.get("darkRatio", 0) > 0.05
-                and stats.get("brightRatio", 0) > 0.15
-            ):
-                logger.info(
-                    "Canvas ready: unique=%d dark=%.2f bright=%.2f",
-                    stats["unique"], stats["darkRatio"], stats["brightRatio"],
-                )
+            if unique == -1:
+                await self.page.wait_for_timeout(1500)
                 return
 
-            await self.page.wait_for_timeout(250)
+            if unique >= 50:
+                logger.info("Canvas ready: unique=%d", unique)
+                return
 
-        logger.warning("Canvas belum siap setelah %d ms", timeout_ms)
+            await self.page.wait_for_timeout(200)
+
+        logger.warning(
+            "Canvas belum siap setelah %d ms, lanjut saja (screenshot tetap dipakai)",
+            timeout_ms,
+        )
 
     async def _find_knob(self):
         knob = self.page.locator(".slide-verify-slider-mask-item").first
@@ -317,10 +307,6 @@ class SliderCaptchaSolver:
     # ==================== Deteksi ====================
 
     def _detect_hole_and_piece(self, gray):
-        """
-        Return (hole_x, piece_x, confidence) dalam koordinat tepi-kiri.
-        ddddocr mengembalikan titik tengah → dikoreksi -pw/2.
-        """
         piece = self._find_piece(gray)
         if piece is None:
             return None, None, 0.0
@@ -496,7 +482,6 @@ class SliderCaptchaSolver:
         await self.page.mouse.down()
         await asyncio.sleep(random.uniform(0.06, 0.12))
 
-        # Fase 1: sprint cepat ke 78-85%
         fast_ratio = random.uniform(0.78, 0.85)
         fast_dist = distance * fast_ratio
         fast_steps = max(12, int(fast_dist / 6))
@@ -510,7 +495,6 @@ class SliderCaptchaSolver:
             )
             await asyncio.sleep(random.uniform(0.006, 0.014))
 
-        # Fase 2: valley hesitation — jeda kecil di titik balik
         await asyncio.sleep(random.uniform(0.10, 0.22))
         for _ in range(random.randint(1, 3)):
             await self.page.mouse.move(
@@ -520,7 +504,6 @@ class SliderCaptchaSolver:
             )
             await asyncio.sleep(random.uniform(0.02, 0.05))
 
-        # Fase 3: fine-tune lambat
         remain = distance - fast_dist
         fine_steps = max(8, int(remain / 2.0))
         base_x = start_x + fast_dist
@@ -532,7 +515,6 @@ class SliderCaptchaSolver:
             )
             await asyncio.sleep(random.uniform(0.025, 0.055))
 
-        # Fase 4: micro back-off lalu settle sebelum release
         back = random.uniform(1.0, 3.0)
         await self.page.mouse.move(
             start_x + distance - back, start_y, steps=1
