@@ -19,10 +19,11 @@ if _KEY:
     except Exception as exc:
         logger.warning("Gagal inisialisasi Gemini client: %s", exc)
 
+# Model ID diperbarui: gemini-2.5-flash sudah tidak tersedia untuk user baru.
 _MODEL_CANDIDATES = [
-    os.getenv("GEMINI_MODEL", "gemini-2.5-flash"),
-    "gemini-2.0-flash",
-    "gemini-1.5-flash",
+    os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite"),
+    "gemini-3.5-flash-lite",
+    "gemini-3.6-flash",
 ]
 
 _PROMPT = (
@@ -58,8 +59,6 @@ def ask_slider_distance_gemini(image_path: str, model: str | None = None) -> int
         if not m:
             continue
         try:
-            # ✅ PERBAIKAN: pakai keyword argument (data=, mime_type=, text=)
-            # dan campur bytes + str dalam list contents — SDK akan bungkus sendiri
             resp = _CLIENT.models.generate_content(
                 model=m,
                 contents=[
@@ -71,7 +70,8 @@ def ask_slider_distance_gemini(image_path: str, model: str | None = None) -> int
                 ],
                 config=types.GenerateContentConfig(
                     temperature=0,
-                    max_output_tokens=20,
+                    max_output_tokens=200,  # dinaikkan agar tidak terpotong token thinking
+                    # JANGAN set thinking_budget=0 untuk Gemini 3.x (400 INVALID_ARGUMENT)
                 ),
             )
             text = (resp.text or "").strip()
