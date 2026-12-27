@@ -63,7 +63,12 @@ class SliderCaptchaSolver:
                 return False
 
             # Skala offset ke lebar track slider
-            scale = slider_box["width"] / bg_box["width"] if bg_box["width"] else 1
+            bg_box = await image_container.bounding_box()
+slider_box = await slider_handle.bounding_box()
+if not bg_box or not slider_box:
+    return False
+# Skala offset ke lebar track slider
+drag_dist = (offset_x / img.shape[1]) * (bg_box["width"] - slider_box["width"])
             # Jarak geser biasanya proporsional terhadap lebar gambar
             drag_dist = (offset_x / img.shape[1]) * (bg_box["width"] - slider_box["width"])
 
