@@ -19,15 +19,12 @@ if _KEY:
     except Exception as exc:
         logger.warning("Gagal inisialisasi Gemini client: %s", exc)
 
+# flash-lite: tidak ada thinking overhead → paling cepat
 _MODEL_CANDIDATES = [
-    os.getenv("GEMINI_MODEL", "gemini-3.8-flash"),
-    "gemini-3.8-flash",
+    os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite"),
+    "gemini-3.5-flash-lite",
+    "gemini-3.8-flash",  # fallback jika flash-lite gagal
 ]
-
-# Enhancement dimatikan — berdasarkan pengalaman sebelumnya, CLAHE+gamma
-# justru membuat AI bingung (spread 257px di puzzle gelap).
-DARK_MEAN_THRESHOLD = 0
-LOW_STD_THRESHOLD = 0
 
 _PROMPT = (
     "This image is a slider puzzle CAPTCHA. "
@@ -52,12 +49,7 @@ def ask_slider_distance_gemini(
     image_path: str,
     model: str | None = None,
     samples: int = 1,
-    always_enhance: bool = False,
 ) -> int | None:
-    """
-    Tanya AI sekali (default). Model gemini-3.8-flash dengan thinking low
-    cukup konsisten untuk satu sampel, dan lebih cepat.
-    """
     if _CLIENT is None:
         logger.warning("Gemini client tidak tersedia (API key kosong/invalid).")
         return None
@@ -84,7 +76,6 @@ def ask_slider_distance_gemini(
                 config=types.GenerateContentConfig(
                     temperature=0,
                     max_output_tokens=200,
-                    thinking_config=types.ThinkingConfig(thinking_level="low"),
                 ),
             )
             text = (resp.text or "").strip()
