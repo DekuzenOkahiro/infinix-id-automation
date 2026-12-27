@@ -16,25 +16,24 @@ _CLIENT = None
 _KEY = os.getenv("GOOGLE_API_KEY") or os.getenv("GEMINI_API_KEY")
 if _KEY:
     try:
-        # Timeout panjang: model 3.8-flash bisa butuh 10-30 detik.
-        # Default httpx read timeout = 5s → akan putus sebelum respons datang.
-        transport = httpx.HTTPTransport(
-            timeout=httpx.Timeout(connect=15.0, read=60.0, write=15.0, pool=15.0)
+        http_client = httpx.Client(
+            timeout=httpx.Timeout(
+                connect=15.0, read=60.0, write=15.0, pool=15.0
+            ),
+            limits=httpx.Limits(
+                max_connections=20, max_keepalive_connections=10
+            ),
         )
         _CLIENT = genai.Client(
             api_key=_KEY,
-            http_options=types.HttpOptions(
-                httpx_client=httpx.Client(transport=transport)
-            ),
+            http_options=types.HttpOptions(httpx_client=http_client),
         )
+        logger.info("Gemini client siap (model=%s)", os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite"))
     except Exception as exc:
         logger.warning("Gagal inisialisasi Gemini client: %s", exc)
 
-# Model utama: 3.8-flash (lebih akurat, lebih lambat)
-# Fallback: 3.5-flash-lite (cepat, kurang akurat)
 _MODEL_CANDIDATES = [
-    os.getenv("GEMINI_MODEL", "gemini-3.8-flash"),
-    "gemini-3.8-flash",
+    os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite"),
     "gemini-3.5-flash-lite",
 ]
 
