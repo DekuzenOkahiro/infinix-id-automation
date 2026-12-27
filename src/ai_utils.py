@@ -50,25 +50,24 @@ def ask_slider_distance_gemini(image_path: str, model: str | None = None) -> int
         return None
 
     b64 = _encode(image_path)
+    image_bytes = base64.b64decode(b64)
+
     models = [model] if model else _MODEL_CANDIDATES
 
     for m in models:
         if not m:
             continue
         try:
+            # ✅ PERBAIKAN: pakai keyword argument (data=, mime_type=, text=)
+            # dan campur bytes + str dalam list contents — SDK akan bungkus sendiri
             resp = _CLIENT.models.generate_content(
                 model=m,
                 contents=[
-                    types.Content(
-                        role="user",
-                        parts=[
-                            types.Part.from_bytes(
-                                data=base64.b64decode(b64),
-                                mime_type="image/png",
-                            ),
-                            types.Part.from_text(_PROMPT),
-                        ],
-                    )
+                    types.Part.from_bytes(
+                        data=image_bytes,
+                        mime_type="image/png",
+                    ),
+                    types.Part.from_text(text=_PROMPT),
                 ],
                 config=types.GenerateContentConfig(
                     temperature=0,
