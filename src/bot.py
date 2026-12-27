@@ -1,5 +1,6 @@
 import logging
-from playwright.async_api import async_playwright, Page
+
+from playwright.async_api import Error, Page, async_playwright
 
 from .captcha import SliderCaptchaSolver
 from .config import (
@@ -113,7 +114,7 @@ class InfinixBot:
             await confirm_btn.wait_for(state="visible", timeout=10_000)
             await confirm_btn.click()
             logger.info("User Agreement & Privacy Policy dikonfirmasi.")
-        except Exception:
+        except Error:
             logger.info("Pop-up agreement tidak muncul, lanjut ke dashboard.")
 
         # Tunggu redirect ke halaman home
