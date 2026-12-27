@@ -1,6 +1,8 @@
 import asyncio
 import logging
+import os
 import random
+import tempfile
 
 import cv2
 import ddddocr
@@ -10,11 +12,22 @@ from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 
 from .config import CAPTCHA_TIMEOUT, SLIDER_MAX_ATTEMPTS
 
+try:
+    from .ai_utils import ask_slider_distance_gemini
+    AI_AVAILABLE = True
+except Exception as _exc:  # noqa
+    AI_AVAILABLE = False
+    logging.getLogger("captcha").warning("ai_utils tidak tersedia: %s", _exc)
+
 logger = logging.getLogger("captcha")
 
 
 class SliderCaptchaSolver:
-    """Slider puzzle CAPTCHA solver dengan ddddocr + human-like trajectory."""
+    """Slider puzzle CAPTCHA solver untuk widget slide-verify Infinix."""
+
+    LOCAL_CONF_THRESHOLD = 0.80
+    OFFSET_CANDIDATES = [0, 5, -5, 10, -10]
+    CORROBORATION_TOL = 6  # px; cv2 vs dddd dianggap cocok jika selisih <= ini
 
     def __init__(self, page: Page):
         self.page = page
@@ -22,11 +35,7 @@ class SliderCaptchaSolver:
 
     async def solve(self) -> bool:
         for attempt in range(1, SLIDER_MAX_ATTEMPTS + 1):
-            logger.info(
-                "=== CAPTCHA attempt %d/%d ===",
-                attempt,
-                SLIDER_MAX_ATTEMPTS,
-            )
+            logger.info("=== CAPTCHA attempt %d/%d ===", attempt, SLIDER_MAX_ATTEMPTS)
 
             modal = self.page.locator(
                 'text="Please drag the slider to complete the image"'
@@ -34,93 +43,89 @@ class SliderCaptchaSolver:
 
             try:
                 await modal.wait_for(state="visible", timeout=CAPTCHA_TIMEOUT)
-                logger.info("Modal CAPTCHA terdeteksi.")
             except PlaywrightTimeoutError:
-                logger.info("Modal CAPTCHA tidak muncul, dianggap sudah lolos.")
+                logger.info("Modal CAPTCHA tidak muncul, sudah lolos.")
                 return True
 
-            # Tunggu render stabil
-            await self.page.wait_for_timeout(1000)
+            await self.page.wait_for_timeout(800)
 
-            # === 1. Temukan gambar background CAPTCHA ===
-            image_container = await self._find_captcha_image()
-            if image_container is None:
-                logger.error("Gambar CAPTCHA tidak ditemukan sama sekali.")
+            canvas = await self._find_canvas()
+            if canvas is None:
+                logger.error("Canvas CAPTCHA tidak ditemukan.")
                 return False
 
-            bg_box = await image_container.bounding_box()
+            await self._wait_canvas_ready(canvas)
+
+            bg_box = await canvas.bounding_box()
             if not bg_box:
-                logger.error("Bounding box gambar CAPTCHA tidak tersedia.")
+                logger.error("Bounding box canvas tidak tersedia.")
                 return False
 
-            logger.info(
-                "Background CAPTCHA box: x=%.1f y=%.1f w=%.1f h=%.1f",
-                bg_box["x"],
-                bg_box["y"],
-                bg_box["width"],
-                bg_box["height"],
-            )
-
-            # === 2. Temukan knob slider (dan log semua kandidat) ===
-            slider_box = await self._find_slider_handle_diagnostic(bg_box)
-            if slider_box is None:
-                logger.error("Tidak ada knob slider yang valid ditemukan.")
-                # Dump semua elemen yang mungkin relevan untuk debugging
-                await self._dump_slider_candidates()
+            knob_box = await self._find_knob()
+            if knob_box is None:
+                logger.error("Knob slider tidak ditemukan.")
                 return False
 
-            # === 3. Ambil screenshot background & deteksi celah ===
-            bg_bytes = await image_container.screenshot()
-            img = cv2.imdecode(
+            bg_bytes = await canvas.screenshot()
+            gray = cv2.imdecode(
                 np.frombuffer(bg_bytes, np.uint8), cv2.IMREAD_GRAYSCALE
             )
-            if img is None:
+            if gray is None:
                 logger.error("Gagal decode gambar CAPTCHA.")
                 return False
 
-            original_width = img.shape[1]
-            logger.info("Ukuran bitmap background: %d x %d", img.shape[1], img.shape[0])
-
-            offset_x = await self._detect_gap(bg_bytes)
-            if offset_x is None:
-                logger.warning("Gagal mendeteksi celah puzzle.")
-                await asyncio.sleep(1)
-                continue
-
-            # === 4. Hitung jarak drag (METODE BARU: tidak bergantung lebar slider) ===
-            # Konversi offset dari piksel bitmap ke CSS pixel relatif terhadap lebar background
+            original_width = gray.shape[1]
             display_scale = bg_box["width"] / original_width
-            gap_css = offset_x * display_scale
 
-            # Jarak drag adalah posisi celah dalam CSS pixel
-            # (dikurangi posisi awal puzzle piece jika ada elemen piece terpisah)
-            piece_start_css = await self._get_piece_start_css(bg_box)
-            drag_dist = gap_css - piece_start_css
-            drag_dist = max(15.0, drag_dist)  # minimal 15px agar pasti bergeser
+            hole_x, piece_x, confidence = self._detect_hole_and_piece(gray)
+
+            source = "local"
+            drag_px = None
+
+            if (
+                hole_x is None
+                or piece_x is None
+                or confidence < self.LOCAL_CONF_THRESHOLD
+            ):
+                logger.info(
+                    "Local kurang yakin (hole=%s piece=%s conf=%.2f), coba AI...",
+                    hole_x, piece_x, confidence,
+                )
+                ai_dist = await self._ai_detect_drag_distance(bg_bytes)
+                if ai_dist is not None:
+                    drag_px = ai_dist
+                    source = "ai"
+                elif hole_x is not None and piece_x is not None:
+                    drag_px = hole_x - piece_x
+                    source = "local-fallback"
+                else:
+                    logger.warning("Local & AI gagal, refresh CAPTCHA.")
+                    await self._refresh_captcha()
+                    continue
+            else:
+                drag_px = hole_x - piece_x
+
+            offset = self.OFFSET_CANDIDATES[
+                (attempt - 1) % len(self.OFFSET_CANDIDATES)
+            ]
+            drag_px = max(15, int(round(drag_px + offset)))
+            drag_dist = drag_px * display_scale
 
             logger.info(
-                "offset_px=%.1f | original_w=%d | display_w=%.1f | "
-                "scale=%.4f | gap_css=%.1f | piece_start_css=%.1f | "
-                "drag_dist=%.1f",
-                offset_x,
-                original_width,
-                bg_box["width"],
-                display_scale,
-                gap_css,
-                piece_start_css,
-                drag_dist,
+                "source=%s hole=%s piece=%s conf=%.2f offset=%d "
+                "drag_px=%d drag_dist=%.1f",
+                source, hole_x, piece_x, confidence, offset, drag_px, drag_dist,
             )
 
-            # === 5. Lakukan drag ===
-            await self._drag_human_like(slider_box, drag_dist)
+            await self._drag_human_like(knob_box, drag_dist)
             await asyncio.sleep(2.5)
 
             if not await modal.is_visible():
                 logger.info("✅ CAPTCHA berhasil diselesaikan.")
                 return True
 
-            logger.warning("CAPTCHA belum berhasil, mencoba ulang...")
-            await asyncio.sleep(1)
+            logger.warning("CAPTCHA belum berhasil, refresh untuk coba lagi...")
+            await self._refresh_captcha()
 
         logger.error(
             "❌ Gagal menyelesaikan CAPTCHA setelah %d percobaan.",
@@ -128,51 +133,43 @@ class SliderCaptchaSolver:
         )
         return False
 
+    # ==================== AI fallback ====================
+
+    async def _ai_detect_drag_distance(self, canvas_bytes: bytes):
+        if not AI_AVAILABLE:
+            logger.warning("ai_utils tidak tersedia, AI fallback dilewati.")
+            return None
+
+        with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as tmp:
+            tmp.write(canvas_bytes)
+            tmp_path = tmp.name
+
+        try:
+            dist = ask_slider_distance_gemini(tmp_path)
+            if dist is None:
+                logger.warning("AI tidak mengembalikan jarak valid.")
+                return None
+            dist = int(dist)
+            logger.info("Jarak dari AI: %d px", dist)
+            return max(dist, 15)
+        except Exception as e:
+            logger.error("Exception AI: %s", e)
+            return None
+        finally:
+            try:
+                os.unlink(tmp_path)
+            except Exception:
+                pass
+
     # ==================== Pencarian elemen ====================
 
-    async def _find_captcha_image(self):
-        """Cari elemen gambar background CAPTCHA yang benar."""
+    async def _find_canvas(self):
         selectors = [
-            'canvas',
-            'img[src*="captcha"]',
-            'img[class*="captcha"]',
-            '[class*="captcha-img"]',
-            '[class*="captcha-image"]',
-            '[class*="puzzle"]',
+            "canvas.slide-verify-block",
+            "canvas",
+            '[class*="slide-verify"] canvas',
         ]
         for sel in selectors:
-            loc = self.page.locator(sel).first
-            if await loc.count() == 0:
-                continue
-            if not await loc.is_visible():
-                continue
-            box = await loc.bounding_box()
-            if box and box["width"] > 100 and box["height"] > 50:
-                logger.info("Background image ditemukan via selector: %s", sel)
-                return loc
-        return None
-
-    async def _find_slider_handle_diagnostic(self, bg_box):
-        """
-        Cari knob slider dengan diagnostik lengkap.
-        Mencatat semua kandidat dan menolak yang terlalu lebar (track).
-        """
-        candidates_selectors = [
-            ".slider-btn",
-            ".slider-handle",
-            ".captcha-slider-btn",
-            ".slide-verify-block",
-            '[class*="slider"] [class*="btn"]',
-            '[class*="slider"] [class*="handle"]',
-            '[class*="slider"] [class*="block"]',
-            '[class*="slide"] [class*="block"]',
-            '[class*="slide"] [class*="btn"]',
-        ]
-
-        logger.info("Mencari kandidat slider handle...")
-        best = None
-
-        for sel in candidates_selectors:
             loc = self.page.locator(sel).first
             if await loc.count() == 0:
                 continue
@@ -180,252 +177,294 @@ class SliderCaptchaSolver:
                 if not await loc.is_visible():
                     continue
                 box = await loc.bounding_box()
-            except Exception as exc:
-                logger.debug("Error saat inspect '%s': %s", sel, exc)
-                continue
-
-            if not box:
-                continue
-
-            logger.info(
-                "  Kandidat '%s' -> x=%.1f y=%.1f w=%.1f h=%.1f",
-                sel,
-                box["x"],
-                box["y"],
-                box["width"],
-                box["height"],
-            )
-
-            # Tolak jika lebar >= 35% lebar background (kemungkinan track)
-            if box["width"] >= bg_box["width"] * 0.35:
-                logger.info(
-                    "    ⚠️ Ditolak: lebar %.1f >= %.1f (35%% dari background)",
-                    box["width"],
-                    bg_box["width"] * 0.35,
-                )
-                continue
-
-            # Pilih yang paling kecil (knob)
-            if best is None or box["width"] < best["width"]:
-                best = box
-
-        if best:
-            logger.info(
-                "✅ Knob slider terpilih: x=%.1f y=%.1f w=%.1f h=%.1f",
-                best["x"],
-                best["y"],
-                best["width"],
-                best["height"],
-            )
-        else:
-            logger.warning("❌ Tidak ada kandidat slider yang valid.")
-
-        return best
-
-    async def _dump_slider_candidates(self):
-        """Dump semua elemen yang mungkin relevan untuk debugging manual."""
-        logger.info("=== DUMP KANDIDAT ELEMEN SLIDER ===")
-        selectors = [
-            '[class*="slider"]',
-            '[class*="slide"]',
-            '[class*="btn"]',
-            '[class*="handle"]',
-            '[class*="block"]',
-        ]
-        seen = set()
-        for sel in selectors:
-            loc = self.page.locator(sel)
-            count = await loc.count()
-            logger.info("Selector '%s' -> %d elemen", sel, count)
-            for i in range(min(count, 10)):
-                el = loc.nth(i)
-                try:
-                    box = await el.bounding_box()
-                    tag = await el.evaluate("el => el.tagName")
-                    cls = await el.evaluate("el => el.className")
-                    key = f"{tag}.{cls}"
-                    if key in seen:
-                        continue
-                    seen.add(key)
-                    if box:
-                        logger.info(
-                            "  [%s] class='%s' box=(x=%.1f y=%.1f w=%.1f h=%.1f)",
-                            tag,
-                            cls,
-                            box["x"],
-                            box["y"],
-                            box["width"],
-                            box["height"],
-                        )
-                except Exception:
-                    continue
-
-    async def _get_piece_start_css(self, bg_box) -> float:
-        """Dapatkan posisi awal puzzle piece (jika ada elemen terpisah)."""
-        piece_selectors = [
-            '.captcha-piece',
-            '.puzzle-piece',
-            '[class*="slice"]',
-            '[class*="piece"]',
-        ]
-        for sel in piece_selectors:
-            loc = self.page.locator(sel).first
-            if await loc.count() == 0:
-                continue
-            try:
-                if not await loc.is_visible():
-                    continue
-                box = await loc.bounding_box()
-                if box:
-                    start = max(0.0, box["x"] - bg_box["x"])
-                    logger.info(
-                        "Puzzle piece terdeteksi: x=%.1f, start_css=%.1f",
-                        box["x"],
-                        start,
-                    )
-                    return start
+                if box and box["width"] > 100 and box["height"] > 50:
+                    return loc
             except Exception:
                 continue
-        return 0.0
-
-    # ==================== Deteksi celah ====================
-
-    async def _detect_gap(self, bg_bytes: bytes) -> int | None:
-        """Coba deteksi celah dengan ddddocr, lalu fallback contour."""
-        # Coba cari elemen piece terpisah
-        piece_selectors = [
-            '.captcha-piece',
-            '.puzzle-piece',
-            '[class*="slice"]',
-            '[class*="piece"]',
-        ]
-        for sel in piece_selectors:
-            loc = self.page.locator(sel).first
-            if await loc.count() == 0:
-                continue
-            try:
-                if not await loc.is_visible():
-                    continue
-                piece_bytes = await loc.screenshot(omit_background=True)
-                result = self._try_ddddocr(piece_bytes, bg_bytes)
-                if result is not None:
-                    return result
-            except Exception as exc:
-                logger.debug("Gagal dengan piece selector '%s': %s", sel, exc)
-
-        # Fallback: contour pada gambar penuh
-        return self._detect_gap_from_full_image(bg_bytes)
-
-    def _try_ddddocr(self, piece_bytes: bytes, bg_bytes: bytes) -> int | None:
-        """Coba ddddocr dengan kedua mode simple_target."""
-        for simple_target in (False, True):
-            try:
-                res = self._ocr.slide_match(
-                    piece_bytes,
-                    bg_bytes,
-                    simple_target=simple_target,
-                )
-                logger.info(
-                    "ddddocr simple_target=%s -> %s",
-                    simple_target,
-                    res,
-                )
-                target = res.get("target")
-                if target:
-                    # target = [x1, y1, x2, y2]; x1 adalah tepi kiri celah
-                    return int(target[0])
-            except Exception as exc:
-                logger.debug(
-                    "slide_match simple_target=%s gagal: %s",
-                    simple_target,
-                    exc,
-                )
         return None
 
-    def _detect_gap_from_full_image(self, img_bytes: bytes) -> int | None:
-        """Fallback: deteksi celah dari gambar penuh menggunakan contour."""
-        img = cv2.imdecode(
-            np.frombuffer(img_bytes, np.uint8), cv2.IMREAD_GRAYSCALE
-        )
-        if img is None:
+    async def _wait_canvas_ready(self, canvas, timeout_ms: int = 4000) -> None:
+        loop = asyncio.get_event_loop()
+        deadline = loop.time() + timeout_ms / 1000
+        while loop.time() < deadline:
+            try:
+                unique = await canvas.evaluate(
+                    """c => {
+                        try {
+                            const ctx = c.getContext('2d');
+                            const d = ctx.getImageData(0, 0, c.width, c.height).data;
+                            const s = new Set();
+                            for (let i = 0; i < d.length; i += 500) {
+                                s.add(d[i]);
+                                if (s.size > 10) break;
+                            }
+                            return s.size;
+                        } catch (e) { return -1; }
+                    }"""
+                )
+            except Exception:
+                unique = -1
+
+            if unique == -1:
+                await self.page.wait_for_timeout(1200)
+                return
+            if unique and unique > 5:
+                return
+            await self.page.wait_for_timeout(250)
+
+    async def _find_knob(self):
+        knob = self.page.locator(".slide-verify-slider-mask-item").first
+        if await knob.count() == 0:
+            return None
+        try:
+            if not await knob.is_visible():
+                return None
+            box = await knob.bounding_box()
+            if box and box["width"] > 0 and box["height"] > 0:
+                return box
+        except Exception:
+            return None
+        return None
+
+    async def _refresh_captcha(self) -> None:
+        try:
+            refresh = self.page.locator(".slide-verify-refresh-icon").first
+            if await refresh.count() > 0 and await refresh.is_visible():
+                await refresh.click()
+                logger.info("CAPTCHA di-refresh via ikon.")
+                await asyncio.sleep(1.8)
+                return
+        except Exception as e:
+            logger.debug("Refresh ikon gagal: %s", e)
+
+        logger.info("Menunggu auto-refresh CAPTCHA...")
+        await asyncio.sleep(2.0)
+
+    # ==================== Deteksi ====================
+
+    def _detect_hole_and_piece(self, gray):
+        """
+        Return (hole_x, piece_x, confidence) dalam koordinat tepi-kiri.
+        ddddocr mengembalikan titik tengah → dikoreksi -pw/2.
+        """
+        piece = self._find_piece(gray)
+        if piece is None:
+            return None, None, 0.0
+
+        piece_x, piece_box = piece
+        pw = piece_box[2]
+        logger.info("Piece: x=%d box=%s", piece_x, piece_box)
+
+        template = self._extract_piece_template(gray, piece_box)
+        if template is None:
+            return None, piece_x, 0.0
+
+        cv2_x, cv2_conf = self._find_hole_via_template(gray, template, piece_x)
+        raw_dddd = self._find_hole_via_ddddocr(gray, template, piece_x)
+
+        dddd_x = None
+        if raw_dddd is not None:
+            if cv2_x is not None:
+                diff = raw_dddd - cv2_x
+                if abs(diff - pw / 2) <= 8:
+                    dddd_x = raw_dddd - pw / 2
+                elif abs(diff) <= 8:
+                    dddd_x = raw_dddd
+                else:
+                    dddd_x = raw_dddd - pw / 2
+            else:
+                dddd_x = raw_dddd - pw / 2
+            logger.info(
+                "dddd raw=%s -> adjusted=%s (pw=%d)", raw_dddd, dddd_x, pw
+            )
+
+        if cv2_x is not None and cv2_conf >= self.LOCAL_CONF_THRESHOLD:
+            return cv2_x, piece_x, cv2_conf
+
+        if (
+            cv2_x is not None
+            and dddd_x is not None
+            and abs(cv2_x - dddd_x) <= self.CORROBORATION_TOL
+        ):
+            conf = max(cv2_conf, 0.88)
+            logger.info(
+                "cv2 & dddd cocok (selisih %d px) → conf=%.2f",
+                abs(cv2_x - dddd_x), conf,
+            )
+            return cv2_x, piece_x, conf
+
+        if dddd_x is not None:
+            return dddd_x, piece_x, 0.60
+
+        if cv2_x is not None:
+            return cv2_x, piece_x, cv2_conf
+
+        return None, piece_x, 0.0
+
+    def _find_piece(self, gray):
+        h, w = gray.shape[:2]
+
+        for low, high in [(50, 150), (80, 180), (30, 100), (100, 200)]:
+            edges = cv2.Canny(gray, low, high)
+            kernel = np.ones((3, 3), np.uint8)
+            edges = cv2.dilate(edges, kernel, iterations=1)
+
+            contours, _ = cv2.findContours(
+                edges, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE
+            )
+
+            best = None
+            for c in contours:
+                x, y, cw, ch = cv2.boundingRect(c)
+
+                if x > 25:
+                    continue
+                if not (25 <= cw <= 70 and 25 <= ch <= 70):
+                    continue
+                aspect = cw / max(ch, 1)
+                if not (0.55 <= aspect <= 1.8):
+                    continue
+                if not (h * 0.05 < y < h * 0.95):
+                    continue
+
+                area = cw * ch
+                if best is None or area > best[0]:
+                    best = (area, x, y, cw, ch)
+
+            if best is not None:
+                _, x, y, cw, ch = best
+                logger.info(
+                    "Piece ditemukan (Canny %d/%d): x=%d y=%d w=%d h=%d",
+                    low, high, x, y, cw, ch,
+                )
+                return x, (x, y, cw, ch)
+
+        logger.warning("Piece tidak ditemukan di semua Canny threshold.")
+        return None
+
+    def _extract_piece_template(self, gray, piece_box):
+        x, y, cw, ch = piece_box
+        h, w = gray.shape[:2]
+        x2 = min(w, x + cw)
+        y2 = min(h, y + ch)
+        if x2 - x < 10 or y2 - y < 10:
+            return None
+        return gray[y:y2, x:x2]
+
+    def _find_hole_via_template(self, gray, piece_template, piece_x):
+        h, w = gray.shape[:2]
+        ph, pw = piece_template.shape[:2]
+
+        search_start = piece_x + pw + 2
+        if search_start >= w - pw:
+            return None, 0.0
+
+        search_region = gray[:, search_start:]
+
+        try:
+            res = cv2.matchTemplate(
+                search_region, piece_template, cv2.TM_CCOEFF_NORMED
+            )
+            _, max_val, _, max_loc = cv2.minMaxLoc(res)
+            candidate_x = max_loc[0] + search_start
+
+            logger.info(
+                "cv2.matchTemplate: x=%d conf=%.3f", candidate_x, max_val
+            )
+            return candidate_x, float(max_val)
+        except Exception as e:
+            logger.debug("Template match error: %s", e)
+            return None, 0.0
+
+    def _find_hole_via_ddddocr(self, gray, piece_template, piece_x):
+        """Return koordinat mentah ddddocr (biasanya titik tengah gap)."""
+        h, w = gray.shape[:2]
+        ph, pw = piece_template.shape[:2]
+
+        search_start = piece_x + pw + 2
+        if search_start >= w - pw:
             return None
 
-        h, w = img.shape[:2]
-        edges = cv2.Canny(img, 80, 180)
-        contours, _ = cv2.findContours(
-            edges, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE
-        )
+        search_region = gray[:, search_start:]
 
-        candidates = []
-        for c in contours:
-            x, y, cw, ch = cv2.boundingRect(c)
-            area = cw * ch
-            aspect = cw / max(ch, 1)
-            if (
-                h * w * 0.005 < area < h * w * 0.08
-                and 0.6 < aspect < 1.6
-                and w * 0.15 < x < w * 0.9
-                and h * 0.1 < y < h * 0.85
-            ):
-                candidates.append((area, x))
+        try:
+            ok1, piece_png = cv2.imencode(".png", piece_template)
+            ok2, search_png = cv2.imencode(".png", search_region)
+            if not (ok1 and ok2):
+                return None
 
-        if not candidates:
-            return None
+            for simple in (True, False):
+                try:
+                    res = self._ocr.slide_match(
+                        piece_png.tobytes(),
+                        search_png.tobytes(),
+                        simple_target=simple,
+                    )
+                    target = res.get("target")
+                    logger.info("ddddocr simple=%s: target=%s", simple, target)
+                    if target:
+                        return int(target[0]) + search_start
+                except Exception as e:
+                    logger.debug("ddddocr simple=%s: %s", simple, e)
+        except Exception as e:
+            logger.debug("ddddocr encode: %s", e)
 
-        candidates.sort(key=lambda t: t[0], reverse=True)
-        logger.info(
-            "Fallback contour: celah ditemukan di x=%d (dari %d kandidat)",
-            candidates[0][1],
-            len(candidates),
-        )
-        return candidates[0][1]
+        return None
 
-    # ==================== Trajektori human-like ====================
+    # ==================== Drag ====================
 
-    async def _drag_human_like(self, slider_box, distance: float) -> None:
-        """
-        Trajektori: cepat di awal (sprint), lalu pelan di akhir (fine-tune).
-        """
-        start_x = slider_box["x"] + slider_box["width"] / 2
-        start_y = slider_box["y"] + slider_box["height"] / 2
+    async def _drag_human_like(self, knob_box, distance: float) -> None:
+        start_x = knob_box["x"] + knob_box["width"] / 2
+        start_y = knob_box["y"] + knob_box["height"] / 2
         distance = max(10.0, float(distance))
-
-        logger.info(
-            "Memulai drag: start=(%.1f, %.1f), distance=%.1f",
-            start_x,
-            start_y,
-            distance,
-        )
 
         await self.page.mouse.move(start_x, start_y)
         await self.page.mouse.down()
-        await asyncio.sleep(random.uniform(0.08, 0.16))
+        await asyncio.sleep(random.uniform(0.06, 0.12))
 
-        # Fase 1: sprint cepat
-        fast_dist = distance * random.uniform(0.65, 0.78)
-        fast_steps = max(10, int(fast_dist / 8))
-
+        # Fase 1: sprint cepat ke 78-85%
+        fast_ratio = random.uniform(0.78, 0.85)
+        fast_dist = distance * fast_ratio
+        fast_steps = max(12, int(fast_dist / 6))
         for i in range(1, fast_steps + 1):
             t = i / fast_steps
-            eased = 1 - (1 - t) ** 2
-            x = start_x + fast_dist * eased
-            y = start_y + random.uniform(-1.5, 1.5)
-            await self.page.mouse.move(x, y, steps=1)
-            await asyncio.sleep(random.uniform(0.008, 0.018))
+            eased = 1 - (1 - t) ** 2.2
+            await self.page.mouse.move(
+                start_x + fast_dist * eased,
+                start_y + random.uniform(-2.0, 2.0),
+                steps=1,
+            )
+            await asyncio.sleep(random.uniform(0.006, 0.014))
 
-        await asyncio.sleep(random.uniform(0.12, 0.25))
+        # Fase 2: "valley hesitation" — jeda kecil di titik balik
+        await asyncio.sleep(random.uniform(0.10, 0.22))
+        for _ in range(random.randint(1, 3)):
+            await self.page.mouse.move(
+                start_x + fast_dist + random.uniform(-1.5, 1.5),
+                start_y + random.uniform(-1.0, 1.0),
+                steps=1,
+            )
+            await asyncio.sleep(random.uniform(0.02, 0.05))
 
-        # Fase 2: fine-tune
+        # Fase 3: fine-tune lambat
         remain = distance - fast_dist
-        fine_steps = max(12, int(remain / 2.5))
+        fine_steps = max(8, int(remain / 2.0))
         base_x = start_x + fast_dist
-
         for i in range(1, fine_steps + 1):
             t = i / fine_steps
-            x = base_x + remain * (1 - (1 - t) ** 3)
-            y = start_y + random.uniform(-0.8, 0.8)
-            await self.page.mouse.move(x, y, steps=1)
-            await asyncio.sleep(random.uniform(0.02, 0.045))
+            x = base_x + remain * (1 - (1 - t) ** 2.5)
+            await self.page.mouse.move(
+                x, start_y + random.uniform(-0.8, 0.8), steps=1
+            )
+            await asyncio.sleep(random.uniform(0.025, 0.055))
+
+        # Fase 4: micro back-off lalu settle sebelum release
+        back = random.uniform(1.0, 3.0)
+        await self.page.mouse.move(
+            start_x + distance - back, start_y, steps=1
+        )
+        await asyncio.sleep(random.uniform(0.04, 0.09))
+        await self.page.mouse.move(start_x + distance, start_y, steps=1)
+        await asyncio.sleep(random.uniform(0.03, 0.07))
 
         await self.page.mouse.up()
-        logger.info("Drag selesai.")
