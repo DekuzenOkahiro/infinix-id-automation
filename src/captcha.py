@@ -1,7 +1,9 @@
 import asyncio
 import logging
+import random
 
 import cv2
+import ddddocr
 import numpy as np
 from playwright.async_api import Page
 from playwright.async_api import TimeoutError as PlaywrightTimeoutError
@@ -12,10 +14,13 @@ logger = logging.getLogger("captcha")
 
 
 class SliderCaptchaSolver:
+    """Slider puzzle CAPTCHA solver dengan ddddocr + human-like trajectory."""
+
     def __init__(self, page: Page):
         self.page = page
+        self._ocr = ddddocr.DdddOcr(det=False, ocr=False, show_ad=False)
 
-    async def solve(self, allow_manual_fallback: bool = True) -> bool:
+    async def solve(self) -> bool:
         for attempt in range(1, SLIDER_MAX_ATTEMPTS + 1):
             logger.info(
                 "Menyelesaikan slider CAPTCHA (percobaan %d/%d)...",
@@ -33,8 +38,6 @@ class SliderCaptchaSolver:
                 logger.info("Modal CAPTCHA tidak muncul, dianggap sudah lolos.")
                 return True
 
-            # Cari container gambar captcha dan elemen slider
-            # Selector umum untuk widget puzzle; sesuaikan jika DOM berubah
             image_container = self.page.locator(
                 '.captcha-image, canvas, [class*="puzzle"], [class*="captcha-img"]'
             ).first
@@ -44,35 +47,43 @@ class SliderCaptchaSolver:
             ).first
 
             if await image_container.count() == 0 or await slider_handle.count() == 0:
-                logger.warning("Elemen CAPTCHA/slider tidak terdeteksi otomatis.")
-                if allow_manual_fallback:
-                    return await self._manual_fallback(modal)
+                logger.error("Elemen CAPTCHA/slider tidak terdeteksi otomatis.")
                 return False
 
-            # Screenshot area captcha untuk analisis offset
-            img_bytes = await image_container.screenshot()
-            img = cv2.imdecode(np.frombuffer(img_bytes, np.uint8), cv2.IMREAD_GRAYSCALE)
-            if img is None:
-                logger.error("Gagal decode gambar CAPTCHA.")
-                return False
+            piece_el = self.page.locator(
+                '.captcha-piece, .puzzle-piece, [class*="slice"], [class*="piece"]'
+            ).first
 
-            # Deteksi posisi potongan puzzle (template kecil di dalam gambar besar)
-            # Pendekatan: cari area dengan kontras tinggi / tepi vertikal sebagai celah
-            # Untuk gambar dengan 1 puzzle piece, estimasi via edge detection di tengah
-            offset_x = self._estimate_offset_from_edges(img)
+            bg_bytes = await image_container.screenshot()
+
+            if await piece_el.count() > 0:
+                piece_bytes = await piece_el.screenshot()
+                offset_x = self._detect_gap_ddddocr(piece_bytes, bg_bytes)
+            else:
+                offset_x = self._detect_gap_from_full_image(bg_bytes)
+
+            if offset_x is None:
+                logger.warning("Gagal mendeteksi posisi celah, mencoba ulang...")
+                await asyncio.sleep(1)
+                continue
 
             bg_box = await image_container.bounding_box()
             slider_box = await slider_handle.bounding_box()
             if not bg_box or not slider_box:
                 return False
 
-            # Skala offset ke lebar track slider
-            # Jarak geser biasanya proporsional terhadap lebar gambar
-            drag_dist = (offset_x / img.shape[1]) * (
+            img_width = bg_box["width"]
+            drag_dist = (offset_x / img_width) * (
                 bg_box["width"] - slider_box["width"]
             )
+            logger.info(
+                "Offset=%.1fpx, drag_dist=%.1fpx (img_w=%.1f)",
+                offset_x,
+                drag_dist,
+                img_width,
+            )
 
-            await self._drag_slider(slider_handle, slider_box, drag_dist)
+            await self._drag_human_like(slider_box, drag_dist)
             await asyncio.sleep(2)
 
             if not await modal.is_visible():
@@ -80,65 +91,125 @@ class SliderCaptchaSolver:
                 return True
 
             logger.warning("CAPTCHA belum berhasil, mencoba ulang...")
+            await asyncio.sleep(1)
 
         logger.error(
             "Gagal menyelesaikan CAPTCHA setelah %d percobaan.",
             SLIDER_MAX_ATTEMPTS,
         )
-        return await self._manual_fallback(None) if allow_manual_fallback else False
+        return False
 
-    def _estimate_offset_from_edges(self, img: np.ndarray) -> int:
-        """Estimasi posisi puzzle piece menggunakan Canny + contour."""
-        edges = cv2.Canny(img, 100, 200)
+    # ==================== Deteksi celah ====================
+
+    def _detect_gap_ddddocr(
+        self, piece_bytes: bytes, bg_bytes: bytes
+    ) -> int | None:
+        """Deteksi posisi puzzle piece di dalam background menggunakan ddddocr."""
+        try:
+            res = self._ocr.slide_match(
+                piece_bytes, bg_bytes, simple_target=False
+            )
+            target = res.get("target")
+            if target:
+                return int(target[0])
+        except Exception as exc:
+            logger.debug("slide_match simple_target=False gagal: %s", exc)
+
+        try:
+            res = self._ocr.slide_match(
+                piece_bytes, bg_bytes, simple_target=True
+            )
+            target = res.get("target")
+            if target:
+                return int(target[0])
+        except Exception as exc:
+            logger.debug("slide_match simple_target=True gagal: %s", exc)
+
+        return None
+
+    def _detect_gap_from_full_image(self, img_bytes: bytes) -> int | None:
+        """
+        Fallback jika puzzle piece menyatu di dalam satu canvas/gambar.
+        Gunakan edge + contour untuk menemukan celah puzzle.
+        """
+        img = cv2.imdecode(np.frombuffer(img_bytes, np.uint8), cv2.IMREAD_GRAYSCALE)
+        if img is None:
+            return None
+
+        h, w = img.shape[:2]
+        edges = cv2.Canny(img, 80, 180)
         contours, _ = cv2.findContours(
             edges, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE
         )
-        h, w = img.shape[:2]
 
         candidates = []
         for c in contours:
             x, y, cw, ch = cv2.boundingRect(c)
             area = cw * ch
-            # Filter contour kecil di area tengah sebagai potongan puzzle
-            if 20 < area < (h * w * 0.15) and 0 < x < w * 0.9:
-                candidates.append((area, x, y, cw, ch))
+            aspect = cw / max(ch, 1)
+            if (
+                h * w * 0.005 < area < h * w * 0.08
+                and 0.6 < aspect < 1.6
+                and w * 0.15 < x < w * 0.9
+                and h * 0.1 < y < h * 0.85
+            ):
+                candidates.append((area, x))
 
         if not candidates:
-            # Fallback: tengah gambar
-            return w // 2
+            return None
 
-        # Ambil contour dengan area paling relevan
         candidates.sort(key=lambda t: t[0], reverse=True)
         return candidates[0][1]
 
-    async def _drag_slider(self, _handle, slider_box, distance: float) -> None:
+    # ==================== Trajektori human-like ====================
+
+    async def _drag_human_like(self, slider_box, distance: float) -> None:
+        """
+        Simulasi drag dengan kurva Bézier kuadratik, ease-in-out timing,
+        overshoot kecil + koreksi, dan micro-jitter vertikal.
+        """
         start_x = slider_box["x"] + slider_box["width"] / 2
         start_y = slider_box["y"] + slider_box["height"] / 2
         distance = max(10, distance)
 
+        overshoot_px = random.uniform(2, 6) if distance > 80 else 0
+        total_dist = distance + overshoot_px
+        final_dist = distance
+
+        ctrl_x = start_x + total_dist * random.uniform(0.35, 0.65)
+        ctrl_y = start_y + random.uniform(-12, 12)
+
+        points = []
+        steps = max(25, int(total_dist / 6))
+
+        for i in range(steps + 1):
+            t = i / steps
+            eased = t * t * (3 - 2 * t)
+            x = (
+                (1 - eased) ** 2 * start_x
+                + 2 * (1 - eased) * eased * ctrl_x
+                + eased**2 * (start_x + total_dist)
+            )
+            y = (
+                (1 - eased) ** 2 * start_y
+                + 2 * (1 - eased) * eased * ctrl_y
+                + eased**2 * start_y
+            )
+            y += random.uniform(-0.8, 0.8)
+            points.append((x, y))
+
         await self.page.mouse.move(start_x, start_y)
         await self.page.mouse.down()
+        await asyncio.sleep(random.uniform(0.08, 0.18))
 
-        steps = 25
-        for i in range(1, steps + 1):
-            await self.page.mouse.move(
-                start_x + distance * (i / steps),
-                start_y + (0.5 if i % 2 == 0 else -0.5),  # slight human jitter
-                steps=1,
-            )
-            await asyncio.sleep(0.015)
+        for x, y in points:
+            await self.page.mouse.move(x, y, steps=1)
+            await asyncio.sleep(random.uniform(0.008, 0.025))
+
+        if overshoot_px > 0:
+            await asyncio.sleep(random.uniform(0.1, 0.2))
+            correction_x = start_x + final_dist
+            await self.page.mouse.move(correction_x, start_y, steps=4)
+            await asyncio.sleep(random.uniform(0.05, 0.1))
 
         await self.page.mouse.up()
-
-    async def _manual_fallback(self, modal) -> bool:
-        logger.warning(
-            "Fallback manual aktif: silakan selesaikan slider di browser dalam 15 detik..."
-        )
-        try:
-            if modal is not None:
-                await modal.wait_for(state="hidden", timeout=15_000)
-            else:
-                await self.page.wait_for_timeout(15_000)
-            return True
-        except PlaywrightTimeoutError:
-            return False
