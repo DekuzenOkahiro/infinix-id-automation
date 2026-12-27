@@ -1,26 +1,9 @@
-# Python
-__pycache__/
-*.py[cod]
-*.egg-info/
 .venv/
 venv/
-env/
-
-# Playwright / Browser
-playwright-report/
-test-results/
-ms-playwright/
-
-# Output & Secrets
-accounts.csv
-*.txt
-!requirements.txt
+__pycache__/
+*.pyc
 .env
-screenshots/
-captcha_debug/
-
-# IDE / OS
-.vscode/
-.idea/
+accounts.csv
+accounts.txt
+*.log
 .DS_Store
-Thumbs.db
