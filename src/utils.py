@@ -14,11 +14,16 @@ def setup_logger() -> None:
     )
 
 
-def save_account(email: str, password: str, status: str, output_file: Path) -> None:
+def save_account(
+    email: str,
+    password: str,
+    status: str,
+    output_file: Path,
+) -> None:
     """Simpan kredensial ke CSV dan TXT."""
+    output_file = Path(output_file)
     output_file.parent.mkdir(parents=True, exist_ok=True)
 
-    # CSV
     file_exists = output_file.exists()
     with output_file.open("a", newline="", encoding="utf-8") as f:
         writer = csv.writer(f)
@@ -31,7 +36,6 @@ def save_account(email: str, password: str, status: str, output_file: Path) -> N
             status,
         ])
 
-    # TXT ringkas
     txt_file = output_file.with_suffix(".txt")
     with txt_file.open("a", encoding="utf-8") as f:
         f.write(f"{email}|{password}|{status}\n")
