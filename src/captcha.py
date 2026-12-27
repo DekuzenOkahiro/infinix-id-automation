@@ -1,527 +1,198 @@
-import asyncio
-import hashlib
+import base64
 import logging
 import os
-import random
-import tempfile
+import re
+from statistics import median
 
 import cv2
-import ddddocr
 import numpy as np
-from playwright.async_api import Page
-from playwright.async_api import TimeoutError as PlaywrightTimeoutError
+from dotenv import load_dotenv
+from google import genai
+from google.genai import types
 
-from .config import CAPTCHA_TIMEOUT, SLIDER_MAX_ATTEMPTS
+load_dotenv()
 
-try:
-    from .ai_utils import ask_slider_distance_gemini
-    AI_AVAILABLE = True
-except Exception as _exc:  # noqa
-    AI_AVAILABLE = False
-    logging.getLogger("captcha").warning("ai_utils tidak tersedia: %s", _exc)
+logger = logging.getLogger("ai_utils")
 
-logger = logging.getLogger("captcha")
+_CLIENT = None
+_KEY = os.getenv("GOOGLE_API_KEY") or os.getenv("GEMINI_API_KEY")
+if _KEY:
+    try:
+        _CLIENT = genai.Client(api_key=_KEY)
+    except Exception as exc:
+        logger.warning("Gagal inisialisasi Gemini client: %s", exc)
 
-DEBUG_DIR = "/tmp/captcha_debug"
-AI_MIN_DIST = 15
-AI_MAX_DIST = 280
+_MODEL_CANDIDATES = [
+    os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite"),
+    "gemini-3.5-flash-lite",
+    "gemini-3.6-flash",
+]
+
+# Threshold di bawah ini → gambar dianggap "gelap" dan perlu enhancement
+DARK_MEAN_THRESHOLD = 130
+# Threshold std di bawah ini → gambar dianggap "low contrast"
+LOW_STD_THRESHOLD = 40
+
+_PROMPT = (
+    "This image is a slider puzzle CAPTCHA. "
+    "The image is small — usually 260 to 340 pixels wide. "
+    "On the left side there is a small puzzle piece (an irregular cut-out shape). "
+    "Somewhere to the right there is a dark gap/hole of the same shape "
+    "where the piece is supposed to fit. "
+    "Estimate the horizontal distance in pixels from the LEFT edge of "
+    "the puzzle piece to the LEFT edge of the gap. "
+    "The answer MUST be a number between 15 and 280. "
+    "If you cannot see both the piece and the gap clearly, return -1. "
+    "Return ONLY a single integer, no units, no explanation."
+)
 
 
-class SliderCaptchaSolver:
-    """Slider puzzle CAPTCHA solver untuk widget slide-verify Infinix."""
+def _encode(image_path: str) -> str:
+    with open(image_path, "rb") as f:
+        return base64.b64encode(f.read()).decode("utf-8")
 
-    LOCAL_CONF_THRESHOLD = 0.80
-    # Offset kecil saja — AI sudah akurat, offset besar merusak.
-    OFFSET_CANDIDATES = [0, 3, -3]
-    CORROBORATION_TOL = 6
 
-    def __init__(self, page: Page):
-        self.page = page
-        self._ocr = ddddocr.DdddOcr(det=False, ocr=False, show_ad=False)
-        self._last_img_hash = None
+def _enhance_image(image_path: str) -> bytes:
+    """
+    Enhancement pipeline untuk puzzle gelap/low-contrast:
+    1. CLAHE (Contrast Limited Adaptive Histogram Equalization) — perkuat kontras lokal
+    2. Gamma correction — naikkan mid-tones tanpa blow-out highlights
+    3. Unsharp mask — pertajam tepi piece & gap
+    4. Return PNG bytes
+    """
+    img = cv2.imread(image_path, cv2.IMREAD_COLOR)
+    if img is None:
+        return None
 
-    async def solve(self) -> bool:
-        os.makedirs(DEBUG_DIR, exist_ok=True)
+    # 1. CLAHE di channel L (LAB) — lebih aman dari histogram equalization global
+    lab = cv2.cvtColor(img, cv2.COLOR_BGR2LAB)
+    l, a, b = cv2.split(lab)
+    clahe = cv2.createCLAHE(clipLimit=2.5, tileGridSize=(8, 8))
+    l_enhanced = clahe.apply(l)
+    enhanced = cv2.cvtColor(cv2.merge([l_enhanced, a, b]), cv2.COLOR_LAB2BGR)
 
-        for attempt in range(1, SLIDER_MAX_ATTEMPTS + 1):
-            logger.info("=== CAPTCHA attempt %d/%d ===", attempt, SLIDER_MAX_ATTEMPTS)
+    # 2. Gamma correction (gamma < 1 → lebih terang)
+    gamma = 0.65
+    inv_gamma = 1.0 / gamma
+    table = np.array(
+        [((i / 255.0) ** inv_gamma) * 255 for i in np.arange(256)]
+    ).astype("uint8")
+    enhanced = cv2.LUT(enhanced, table)
 
-            modal = self.page.locator(
-                'text="Please drag the slider to complete the image"'
-            ).first
+    # 3. Unsharp mask — pertajam tepi
+    blur = cv2.GaussianBlur(enhanced, (0, 0), 1.5)
+    enhanced = cv2.addWeighted(enhanced, 1.6, blur, -0.6, 0)
 
-            try:
-                await modal.wait_for(state="visible", timeout=CAPTCHA_TIMEOUT)
-            except PlaywrightTimeoutError:
-                logger.info("Modal CAPTCHA tidak muncul, sudah lolos.")
-                return True
+    # 4. Encode PNG
+    ok, buf = cv2.imencode(".png", enhanced)
+    if not ok:
+        return None
+    return buf.tobytes()
 
-            await self.page.wait_for_timeout(800)
 
-            canvas = await self._find_canvas()
-            if canvas is None:
-                logger.error("Canvas CAPTCHA tidak ditemukan.")
-                return False
-
-            await self._wait_canvas_ready(canvas)
-
-            bg_box = await canvas.bounding_box()
-            if not bg_box:
-                logger.error("Bounding box canvas tidak tersedia.")
-                return False
-
-            knob_box = await self._find_knob()
-            if knob_box is None:
-                logger.error("Knob slider tidak ditemukan.")
-                return False
-
-            bg_bytes = await canvas.screenshot()
-
-            # Deteksi gambar duplikat (refresh tidak berfungsi)
-            img_hash = hashlib.md5(bg_bytes).hexdigest()[:12]
-            duplicate = (img_hash == self._last_img_hash)
-            self._last_img_hash = img_hash
-
-            gray = cv2.imdecode(
-                np.frombuffer(bg_bytes, np.uint8), cv2.IMREAD_GRAYSCALE
-            )
-            if gray is None:
-                logger.error("Gagal decode gambar CAPTCHA.")
-                return False
-
-            debug_path = f"{DEBUG_DIR}/attempt{attempt}.png"
-            try:
-                with open(debug_path, "wb") as f:
-                    f.write(bg_bytes)
-                logger.info(
-                    "Debug: %s (hash=%s dup=%s mean=%.1f std=%.1f)",
-                    debug_path, img_hash, duplicate, gray.mean(), gray.std(),
-                )
-            except Exception as exc:
-                logger.debug("Gagal simpan debug screenshot: %s", exc)
-
-            if duplicate:
-                logger.warning(
-                    "Puzzle SAMA dengan attempt sebelumnya (hash=%s) — "
-                    "refresh ikon kemungkinan tidak bekerja. Coba reload.",
-                    img_hash,
-                )
-                await self._hard_refresh()
-                continue
-
-            original_width = gray.shape[1]
-            display_scale = bg_box["width"] / original_width
-
-            hole_x, piece_x, confidence = self._detect_hole_and_piece(gray)
-
-            # === STRATEGI BARU ===
-            # Hanya pakai lokal kalau confidence >= 0.80.
-            # Kalau di bawah itu, LANGSUNG AI. Jangan pernah
-            # pakai local-fallback karena terbukti bias.
-            source = "local"
-            drag_px = None
-
-            if (
-                hole_x is not None
-                and piece_x is not None
-                and confidence >= self.LOCAL_CONF_THRESHOLD
-            ):
-                drag_px = hole_x - piece_x
-                source = "local"
-            else:
-                logger.info(
-                    "Local conf rendah (hole=%s piece=%s conf=%.2f), "
-                    "pakai AI (tidak ada local-fallback).",
-                    hole_x, piece_x, confidence,
-                )
-                ai_dist = await self._ai_detect_drag_distance(bg_bytes)
-                if ai_dist is None:
-                    logger.warning("AI gagal, refresh CAPTCHA.")
-                    await self._refresh_captcha()
-                    continue
-                drag_px = ai_dist
-                source = "ai"
-
-            offset = self.OFFSET_CANDIDATES[
-                (attempt - 1) % len(self.OFFSET_CANDIDATES)
-            ]
-            drag_px = max(15, int(round(drag_px + offset)))
-            drag_dist = drag_px * display_scale
-
-            logger.info(
-                "source=%s hole=%s piece=%s conf=%.2f offset=%d "
-                "drag_px=%d drag_dist=%.1f",
-                source, hole_x, piece_x, confidence, offset, drag_px, drag_dist,
-            )
-
-            await self._drag_human_like(knob_box, drag_dist)
-            await asyncio.sleep(2.5)
-
-            if not await modal.is_visible():
-                logger.info("✅ CAPTCHA berhasil diselesaikan.")
-                return True
-
-            logger.warning("CAPTCHA belum berhasil, refresh untuk coba lagi...")
-            await self._refresh_captcha()
-
-        logger.error(
-            "❌ Gagal menyelesaikan CAPTCHA setelah %d percobaan.",
-            SLIDER_MAX_ATTEMPTS,
-        )
+def _needs_enhancement(image_path: str) -> bool:
+    """Cek apakah gambar terlalu gelap atau low-contrast."""
+    gray = cv2.imread(image_path, cv2.IMREAD_GRAYSCALE)
+    if gray is None:
         return False
+    mean = gray.mean()
+    std = gray.std()
+    logger.info(
+        "Image stats: mean=%.1f std=%.1f → enhance=%s",
+        mean, std, (mean < DARK_MEAN_THRESHOLD or std < LOW_STD_THRESHOLD),
+    )
+    return mean < DARK_MEAN_THRESHOLD or std < LOW_STD_THRESHOLD
 
-    # ==================== AI fallback ====================
 
-    async def _ai_detect_drag_distance(self, canvas_bytes: bytes):
-        if not AI_AVAILABLE:
-            logger.warning("ai_utils tidak tersedia, AI fallback dilewati.")
-            return None
-
-        with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as tmp:
-            tmp.write(canvas_bytes)
-            tmp_path = tmp.name
-
-        try:
-            dist = ask_slider_distance_gemini(tmp_path)
-            if dist is None:
+def _one_call(model: str, image_bytes: bytes) -> int | None:
+    try:
+        resp = _CLIENT.models.generate_content(
+            model=model,
+            contents=[
+                types.Part.from_bytes(data=image_bytes, mime_type="image/png"),
+                types.Part.from_text(text=_PROMPT),
+            ],
+            config=types.GenerateContentConfig(
+                temperature=0,
+                max_output_tokens=200,
+            ),
+        )
+        text = (resp.text or "").strip()
+        match = re.search(r"-?\d+", text)
+        if match:
+            val = int(match.group(0))
+            if val < 0:
                 return None
-            dist = int(dist)
-
-            if dist < AI_MIN_DIST or dist > AI_MAX_DIST:
-                logger.warning(
-                    "AI jarak di luar batas wajar: %d px (range %d-%d). Abaikan.",
-                    dist, AI_MIN_DIST, AI_MAX_DIST,
-                )
-                return None
-
-            logger.info("Jarak dari AI: %d px", dist)
-            return dist
-        except Exception as e:
-            logger.error("Exception AI: %s", e)
-            return None
-        finally:
-            try:
-                os.unlink(tmp_path)
-            except Exception:
-                pass
-
-    # ==================== Pencarian elemen ====================
-
-    async def _find_canvas(self):
-        selectors = [
-            "canvas.slide-verify-block",
-            "canvas",
-            '[class*="slide-verify"] canvas',
-        ]
-        for sel in selectors:
-            loc = self.page.locator(sel).first
-            if await loc.count() == 0:
-                continue
-            try:
-                if not await loc.is_visible():
-                    continue
-                box = await loc.bounding_box()
-                if box and box["width"] > 100 and box["height"] > 50:
-                    return loc
-            except Exception:
-                continue
+            return val
+        logger.warning("Model %s mengembalikan teks non-angka: %r", model, text)
+        return None
+    except Exception as exc:
+        logger.warning("Gemini model %s gagal: %s", model, exc)
         return None
 
-    async def _wait_canvas_ready(self, canvas, timeout_ms: int = 4000) -> None:
-        loop = asyncio.get_event_loop()
-        deadline = loop.time() + timeout_ms / 1000
-        while loop.time() < deadline:
-            try:
-                unique = await canvas.evaluate(
-                    """c => {
-                        try {
-                            const ctx = c.getContext('2d');
-                            const d = ctx.getImageData(0, 0, c.width, c.height).data;
-                            const bucket = new Set();
-                            for (let i = 0; i < d.length; i += 400) {
-                                const r = d[i], g = d[i+1], b = d[i+2];
-                                bucket.add((r>>4)<<8 | (g>>4)<<4 | (b>>4));
-                                if (bucket.size > 60) return 60;
-                            }
-                            return bucket.size;
-                        } catch (e) { return -1; }
-                    }"""
-                )
-            except Exception:
-                await self.page.wait_for_timeout(1500)
-                return
 
-            if unique == -1:
-                await self.page.wait_for_timeout(1500)
-                return
+def ask_slider_distance_gemini(
+    image_path: str,
+    model: str | None = None,
+    samples: int = 3,
+    always_enhance: bool = False,
+) -> int | None:
+    """
+    Tanya AI beberapa kali, ambil median.
+    Jika gambar gelap/low-contrast, kirim versi enhanced (CLAHE+gamma+sharpen)
+    supaya AI lebih akurat.
+    """
+    if _CLIENT is None:
+        logger.warning("Gemini client tidak tersedia (API key kosong/invalid).")
+        return None
 
-            if unique >= 50:
-                logger.info("Canvas ready: unique=%d", unique)
-                return
+    # Tentukan gambar yang dikirim: original atau enhanced
+    needs_enhance = always_enhance or _needs_enhancement(image_path)
+    if needs_enhance:
+        enhanced_bytes = _enhance_image(image_path)
+        if enhanced_bytes is not None:
+            image_bytes = enhanced_bytes
+            logger.info("Mengirim versi ENHANCED ke AI (%d bytes)", len(image_bytes))
+        else:
+            image_bytes = base64.b64decode(_encode(image_path))
+            logger.warning("Enhancement gagal, kirim original ke AI")
+    else:
+        image_bytes = base64.b64decode(_encode(image_path))
+        logger.info("Mengirim versi ORIGINAL ke AI (sudah cukup terang)")
 
-            await self.page.wait_for_timeout(200)
+    models = [model] if model else _MODEL_CANDIDATES
+    results: list[int] = []
 
+    for attempt_idx in range(samples):
+        m = models[attempt_idx % len(models)]
+        if not m:
+            continue
+        val = _one_call(m, image_bytes)
+        if val is not None:
+            logger.info(
+                "AI sample %d/%d (model=%s): %d px",
+                attempt_idx + 1, samples, m, val,
+            )
+            results.append(val)
+
+    if not results:
+        logger.warning("Semua sampel AI gagal.")
+        return None
+
+    if len(results) == 1:
+        return results[0]
+
+    med = int(median(results))
+    spread = max(results) - min(results)
+    logger.info(
+        "AI multi-sample: results=%s → median=%d (spread=%d)",
+        results, med, spread,
+    )
+
+    if spread > 30:
         logger.warning(
-            "Canvas belum siap setelah %d ms, lanjut saja.", timeout_ms
+            "AI tidak yakin (spread=%d > 30 px), abaikan hasil.", spread
         )
-
-    async def _find_knob(self):
-        knob = self.page.locator(".slide-verify-slider-mask-item").first
-        if await knob.count() == 0:
-            return None
-        try:
-            if not await knob.is_visible():
-                return None
-            box = await knob.bounding_box()
-            if box and box["width"] > 0 and box["height"] > 0:
-                return box
-        except Exception:
-            return None
         return None
 
-    async def _refresh_captcha(self) -> None:
-        """Klik ikon refresh. Kalau tidak berubah, tunggu."""
-        try:
-            refresh = self.page.locator(".slide-verify-refresh-icon").first
-            if await refresh.count() > 0 and await refresh.is_visible():
-                await refresh.click()
-                logger.info("CAPTCHA di-refresh via ikon.")
-                await asyncio.sleep(2.0)
-                return
-        except Exception as e:
-            logger.debug("Refresh ikon gagal: %s", e)
-
-        logger.info("Menunggu auto-refresh CAPTCHA...")
-        await asyncio.sleep(2.5)
-
-    async def _hard_refresh(self) -> None:
-        """Reload halaman sebagai fallback kalau ikon refresh tidak bekerja."""
-        logger.warning("Hard refresh: reload halaman untuk dapat CAPTCHA baru.")
-        try:
-            await self.page.reload(wait_until="networkidle")
-            await asyncio.sleep(2.0)
-            # Setelah reload, tombol Get Code dan modal harus diklik ulang.
-            # Tidak mungkin karena kita di dalam flow -- jadi ini hanya
-            # untuk kasus di mana halaman sudah reload sendiri.
-        except Exception as e:
-            logger.error("Hard refresh gagal: %s", e)
-
-    # ==================== Deteksi ====================
-
-    def _detect_hole_and_piece(self, gray):
-        piece = self._find_piece(gray)
-        if piece is None:
-            return None, None, 0.0
-
-        piece_x, piece_box = piece
-        pw = piece_box[2]
-        logger.info("Piece: x=%d box=%s", piece_x, piece_box)
-
-        template = self._extract_piece_template(gray, piece_box)
-        if template is None:
-            return None, piece_x, 0.0
-
-        cv2_x, cv2_conf = self._find_hole_via_template(gray, template, piece_x)
-        raw_dddd = self._find_hole_via_ddddocr(gray, template, piece_x)
-
-        dddd_x = None
-        if raw_dddd is not None:
-            if cv2_x is not None:
-                diff = raw_dddd - cv2_x
-                if abs(diff - pw / 2) <= 8:
-                    dddd_x = raw_dddd - pw / 2
-                elif abs(diff) <= 8:
-                    dddd_x = raw_dddd
-                else:
-                    dddd_x = raw_dddd - pw / 2
-            else:
-                dddd_x = raw_dddd - pw / 2
-            logger.info(
-                "dddd raw=%s -> adjusted=%s (pw=%d)", raw_dddd, dddd_x, pw
-            )
-
-        if cv2_x is not None and cv2_conf >= self.LOCAL_CONF_THRESHOLD:
-            return cv2_x, piece_x, cv2_conf
-
-        if (
-            cv2_x is not None
-            and dddd_x is not None
-            and abs(cv2_x - dddd_x) <= self.CORROBORATION_TOL
-        ):
-            conf = max(cv2_conf, 0.88)
-            logger.info(
-                "cv2 & dddd cocok (selisih %d px) → conf=%.2f",
-                abs(cv2_x - dddd_x), conf,
-            )
-            return cv2_x, piece_x, conf
-
-        if dddd_x is not None:
-            return dddd_x, piece_x, 0.60
-
-        if cv2_x is not None:
-            return cv2_x, piece_x, cv2_conf
-
-        return None, piece_x, 0.0
-
-    def _find_piece(self, gray):
-        h, w = gray.shape[:2]
-
-        for low, high in [(50, 150), (80, 180), (30, 100), (100, 200)]:
-            edges = cv2.Canny(gray, low, high)
-            kernel = np.ones((3, 3), np.uint8)
-            edges = cv2.dilate(edges, kernel, iterations=1)
-
-            contours, _ = cv2.findContours(
-                edges, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE
-            )
-
-            best = None
-            for c in contours:
-                x, y, cw, ch = cv2.boundingRect(c)
-
-                if x > 25:
-                    continue
-                if not (25 <= cw <= 70 and 25 <= ch <= 70):
-                    continue
-                aspect = cw / max(ch, 1)
-                if not (0.55 <= aspect <= 1.8):
-                    continue
-                if not (h * 0.05 < y < h * 0.95):
-                    continue
-
-                area = cw * ch
-                if best is None or area > best[0]:
-                    best = (area, x, y, cw, ch)
-
-            if best is not None:
-                _, x, y, cw, ch = best
-                logger.info(
-                    "Piece ditemukan (Canny %d/%d): x=%d y=%d w=%d h=%d",
-                    low, high, x, y, cw, ch,
-                )
-                return x, (x, y, cw, ch)
-
-        logger.warning("Piece tidak ditemukan di semua Canny threshold.")
-        return None
-
-    def _extract_piece_template(self, gray, piece_box):
-        x, y, cw, ch = piece_box
-        h, w = gray.shape[:2]
-        x2 = min(w, x + cw)
-        y2 = min(h, y + ch)
-        if x2 - x < 10 or y2 - y < 10:
-            return None
-        return gray[y:y2, x:x2]
-
-    def _find_hole_via_template(self, gray, piece_template, piece_x):
-        h, w = gray.shape[:2]
-        ph, pw = piece_template.shape[:2]
-
-        search_start = piece_x + pw + 2
-        if search_start >= w - pw:
-            return None, 0.0
-
-        search_region = gray[:, search_start:]
-
-        try:
-            res = cv2.matchTemplate(
-                search_region, piece_template, cv2.TM_CCOEFF_NORMED
-            )
-            _, max_val, _, max_loc = cv2.minMaxLoc(res)
-            candidate_x = max_loc[0] + search_start
-
-            logger.info(
-                "cv2.matchTemplate: x=%d conf=%.3f", candidate_x, max_val
-            )
-            return candidate_x, float(max_val)
-        except Exception as e:
-            logger.debug("Template match error: %s", e)
-            return None, 0.0
-
-    def _find_hole_via_ddddocr(self, gray, piece_template, piece_x):
-        h, w = gray.shape[:2]
-        ph, pw = piece_template.shape[:2]
-
-        search_start = piece_x + pw + 2
-        if search_start >= w - pw:
-            return None
-
-        search_region = gray[:, search_start:]
-
-        try:
-            ok1, piece_png = cv2.imencode(".png", piece_template)
-            ok2, search_png = cv2.imencode(".png", search_region)
-            if not (ok1 and ok2):
-                return None
-
-            for simple in (True, False):
-                try:
-                    res = self._ocr.slide_match(
-                        piece_png.tobytes(),
-                        search_png.tobytes(),
-                        simple_target=simple,
-                    )
-                    target = res.get("target")
-                    logger.info("ddddocr simple=%s: target=%s", simple, target)
-                    if target:
-                        return int(target[0]) + search_start
-                except Exception as e:
-                    logger.debug("ddddocr simple=%s: %s", simple, e)
-        except Exception as e:
-            logger.debug("ddddocr encode: %s", e)
-
-        return None
-
-    # ==================== Drag ====================
-
-    async def _drag_human_like(self, knob_box, distance: float) -> None:
-        start_x = knob_box["x"] + knob_box["width"] / 2
-        start_y = knob_box["y"] + knob_box["height"] / 2
-        distance = max(10.0, float(distance))
-
-        await self.page.mouse.move(start_x, start_y)
-        await self.page.mouse.down()
-        await asyncio.sleep(random.uniform(0.06, 0.12))
-
-        fast_ratio = random.uniform(0.78, 0.85)
-        fast_dist = distance * fast_ratio
-        fast_steps = max(12, int(fast_dist / 6))
-        for i in range(1, fast_steps + 1):
-            t = i / fast_steps
-            eased = 1 - (1 - t) ** 2.2
-            await self.page.mouse.move(
-                start_x + fast_dist * eased,
-                start_y + random.uniform(-2.0, 2.0),
-                steps=1,
-            )
-            await asyncio.sleep(random.uniform(0.006, 0.014))
-
-        await asyncio.sleep(random.uniform(0.10, 0.22))
-        for _ in range(random.randint(1, 3)):
-            await self.page.mouse.move(
-                start_x + fast_dist + random.uniform(-1.5, 1.5),
-                start_y + random.uniform(-1.0, 1.0),
-                steps=1,
-            )
-            await asyncio.sleep(random.uniform(0.02, 0.05))
-
-        remain = distance - fast_dist
-        fine_steps = max(8, int(remain / 2.0))
-        base_x = start_x + fast_dist
-        for i in range(1, fine_steps + 1):
-            t = i / fine_steps
-            x = base_x + remain * (1 - (1 - t) ** 2.5)
-            await self.page.mouse.move(
-                x, start_y + random.uniform(-0.8, 0.8), steps=1
-            )
-            await asyncio.sleep(random.uniform(0.025, 0.055))
-
-        back = random.uniform(1.0, 3.0)
-        await self.page.mouse.move(
-            start_x + distance - back, start_y, steps=1
-        )
-        await asyncio.sleep(random.uniform(0.04, 0.09))
-        await self.page.mouse.move(start_x + distance, start_y, steps=1)
-        await asyncio.sleep(random.uniform(0.03, 0.07))
-
-        await self.page.mouse.up()
+    return med
