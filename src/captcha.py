@@ -26,12 +26,22 @@ DEBUG_DIR = "/tmp/captcha_debug"
 AI_MIN_DIST = 15
 AI_MAX_DIST = 280
 
+# ===== Konstanta drag (dari automation_patterns.py) =====
+DRAG_STEPS = 15
+DRAG_DELAY_MIN = 0.02
+DRAG_DELAY_MAX = 0.06
+DRAG_JITTER_Y = 2.0
+DRAG_FINAL_DELAY = 0.1
+
+# ===== Threshold kepercayaan lokal =====
+LOCAL_TRUST_THRESHOLD = 0.80
+
 
 class SliderCaptchaSolver:
     """Slider puzzle CAPTCHA solver untuk widget slide-verify Infinix."""
 
     LOCAL_CONF_THRESHOLD = 0.50
-    OFFSET_CANDIDATES = [0, -15, 15, -25, 25, -10, 10, -20]
+    OFFSET_CANDIDATES = [0, 0, 0, -5, 5, -10, 10, -15]
     CORROBORATION_TOL = 6
     LOCAL_AI_AGREE_TOL = 10
 
@@ -127,33 +137,53 @@ class SliderCaptchaSolver:
                     hole_x, piece_x, confidence, local_dist,
                 )
 
-            # SELALU tanya AI — tidak ada shortcut local-high.
-            logger.info(
-                "Konsultasi AI (lokal=%s conf=%.2f)...",
-                local_dist, confidence,
-            )
-            ai_dist = await self._ai_detect_drag_distance(bg_bytes)
+            # ===== PRIORITAS LOKAL =====
+            ai_dist = None
+            if local_dist is None or confidence < LOCAL_TRUST_THRESHOLD:
+                logger.info(
+                    "Konsultasi AI (lokal=%s conf=%.2f)...",
+                    local_dist, confidence,
+                )
+                ai_dist = await self._ai_detect_drag_distance(bg_bytes)
+            else:
+                logger.info(
+                    "Lokal conf=%.2f >= %.2f — SKIP AI, pakai lokal.",
+                    confidence, LOCAL_TRUST_THRESHOLD,
+                )
 
             source = None
             drag_px = None
 
-            if ai_dist is None:
-                if local_dist is not None:
-                    drag_px = local_dist
-                    source = "local-fallback"
-                    logger.warning("AI gagal, pakai lokal %d px", local_dist)
-                else:
-                    logger.warning("Lokal & AI gagal, refresh CAPTCHA.")
-                    await self._refresh_captcha()
-                    continue
-            else:
+            if local_dist is not None and confidence >= LOCAL_TRUST_THRESHOLD:
+                drag_px = local_dist
+                source = "local-high"
+                if ai_dist is not None:
+                    logger.info(
+                        "Lokal (%d, conf=%.2f) vs AI (%d) — selisih %d px, "
+                        "PAKAI LOKAL (conf tinggi)",
+                        local_dist, confidence, ai_dist,
+                        abs(local_dist - ai_dist),
+                    )
+            elif ai_dist is not None:
                 drag_px = ai_dist
                 source = "ai"
                 if local_dist is not None:
                     logger.info(
-                        "AI (%d) vs Lokal (%d) — selisih %d px, pakai AI",
-                        ai_dist, local_dist, abs(local_dist - ai_dist),
+                        "AI (%d) vs Lokal (%d, conf=%.2f) — selisih %d px, pakai AI",
+                        ai_dist, local_dist, confidence,
+                        abs(local_dist - ai_dist),
                     )
+            elif local_dist is not None:
+                drag_px = local_dist
+                source = "local-fallback"
+                logger.warning(
+                    "AI gagal, pakai lokal %d px (conf=%.2f)",
+                    local_dist, confidence,
+                )
+            else:
+                logger.warning("Lokal & AI gagal, refresh CAPTCHA.")
+                await self._refresh_captcha()
+                continue
 
             offset = self.OFFSET_CANDIDATES[
                 (attempt - 1) % len(self.OFFSET_CANDIDATES)
@@ -166,7 +196,7 @@ class SliderCaptchaSolver:
                 source, offset, drag_px, drag_dist,
             )
 
-            await self._drag_human_like(knob_box, drag_dist)
+            await self._drag_slider_human_like(knob_box, drag_dist)
             await asyncio.sleep(2.5)
 
             if not await modal.is_visible():
@@ -220,10 +250,6 @@ class SliderCaptchaSolver:
     # ==================== Pencarian elemen ====================
 
     async def _find_canvas(self):
-        """
-        Cari canvas yang benar-benar berisi puzzle.
-        Prioritas: class 'slide-verify-block' (canvas puzzle).
-        """
         selectors = [
             "canvas.slide-verify-block",
             '[class*="slide-verify"] canvas',
@@ -250,9 +276,9 @@ class SliderCaptchaSolver:
 
     async def _wait_canvas_ready(self, canvas, timeout_ms: int = 8000) -> None:
         """
-        Tunggu Canvas punya konten visual yang valid.
-        Kriteria: std luminance > 25 DAN ada piksel gelap ATAU terang.
-        Canvas kosong: std < 5. Puzzle valid: std 30-50.
+        PATCH 1:
+        - Threshold std 25 → 15.
+        - Sampling JS i += 400 → i += 100.
         """
         loop = asyncio.get_event_loop()
         deadline = loop.time() + timeout_ms / 1000
@@ -267,7 +293,7 @@ class SliderCaptchaSolver:
                             const d = ctx.getImageData(0, 0, c.width, c.height).data;
                             let sum = 0, sumSq = 0, n = 0;
                             let dark = 0, bright = 0;
-                            for (let i = 0; i < d.length; i += 400) {
+                            for (let i = 0; i < d.length; i += 100) {
                                 const r = d[i], g = d[i+1], b = d[i+2];
                                 const lum = 0.299*r + 0.587*g + 0.114*b;
                                 sum += lum;
@@ -301,7 +327,7 @@ class SliderCaptchaSolver:
             dark = stats.get("darkRatio", 0)
             bright = stats.get("brightRatio", 0)
 
-            if std > 25 and (dark > 0.01 or bright > 0.01):
+            if std > 15 and (dark > 0.01 or bright > 0.01):
                 logger.info(
                     "Canvas ready: mean=%.1f std=%.1f dark=%.2f bright=%.2f",
                     stats["mean"], std, dark, bright,
@@ -361,20 +387,11 @@ class SliderCaptchaSolver:
         cv2_x, cv2_conf = self._find_hole_via_template(gray, template, piece_x)
         raw_dddd = self._find_hole_via_ddddocr(gray, template, piece_x)
 
-        dddd_x = None
+        # PATCH 3: dddd_x = raw_dddd (tidak di-adjust)
+        dddd_x = raw_dddd
         if raw_dddd is not None:
-            if cv2_x is not None:
-                diff = raw_dddd - cv2_x
-                if abs(diff - pw / 2) <= 8:
-                    dddd_x = raw_dddd - pw / 2
-                elif abs(diff) <= 8:
-                    dddd_x = raw_dddd
-                else:
-                    dddd_x = raw_dddd - pw / 2
-            else:
-                dddd_x = raw_dddd - pw / 2
             logger.info(
-                "dddd raw=%s -> adjusted=%s (pw=%d)", raw_dddd, dddd_x, pw
+                "dddd raw=%s -> adjusted=%s (tidak di-adjust)", raw_dddd, dddd_x
             )
 
         if cv2_x is not None and cv2_conf >= 0.80:
@@ -401,10 +418,27 @@ class SliderCaptchaSolver:
         return None, piece_x, 0.0
 
     def _find_piece(self, gray):
+        """
+        Cari piece di sisi kiri canvas.
+
+        PATCH A:
+        - Filter dilonggarkan: x <= 60 (dari 25), ukuran 20-80 (dari 25-70),
+          aspect 0.4-2.5 (dari 0.55-1.8), y 0.02-0.98 (dari 0.05-0.95).
+        - Debug log: top-5 kandidat contour per Canny threshold.
+        - Invert jika background terang (mean > 120).
+        """
         h, w = gray.shape[:2]
 
+        work = gray
+        if gray.mean() > 120:
+            logger.info(
+                "Background terang (mean=%.1f) → invert untuk Canny",
+                gray.mean(),
+            )
+            work = 255 - gray
+
         for low, high in [(50, 150), (80, 180), (30, 100), (100, 200)]:
-            edges = cv2.Canny(gray, low, high)
+            edges = cv2.Canny(work, low, high)
             kernel = np.ones((3, 3), np.uint8)
             edges = cv2.dilate(edges, kernel, iterations=1)
 
@@ -412,21 +446,35 @@ class SliderCaptchaSolver:
                 edges, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE
             )
 
-            best = None
+            # Kumpulkan semua kandidat (area >= 400)
+            candidates = []
             for c in contours:
                 x, y, cw, ch = cv2.boundingRect(c)
-
-                if x > 25:
+                area = cw * ch
+                if area < 400:
                     continue
-                if not (25 <= cw <= 70 and 25 <= ch <= 70):
+                candidates.append((area, x, y, cw, ch))
+
+            candidates.sort(reverse=True)
+            if candidates:
+                logger.debug(
+                    "Canny %d/%d: %d kandidat, top5=%s",
+                    low, high, len(candidates), candidates[:5],
+                )
+
+            best = None
+            for area, x, y, cw, ch in candidates:
+                # FILTER DILONGGARKAN
+                if x > 60:
+                    continue
+                if not (20 <= cw <= 80 and 20 <= ch <= 80):
                     continue
                 aspect = cw / max(ch, 1)
-                if not (0.55 <= aspect <= 1.8):
+                if not (0.4 <= aspect <= 2.5):
                     continue
-                if not (h * 0.05 < y < h * 0.95):
+                if not (h * 0.02 < y < h * 0.98):
                     continue
 
-                area = cw * ch
                 if best is None or area > best[0]:
                     best = (area, x, y, cw, ch)
 
@@ -501,7 +549,8 @@ class SliderCaptchaSolver:
                     target = res.get("target")
                     logger.info("ddddocr simple=%s: target=%s", simple, target)
                     if target:
-                        return int(target[0]) + search_start
+                        # PATCH 3: target[0] sudah absolut
+                        return int(target[0])
                 except Exception as e:
                     logger.debug("ddddocr simple=%s: %s", simple, e)
         except Exception as e:
@@ -511,54 +560,28 @@ class SliderCaptchaSolver:
 
     # ==================== Drag ====================
 
-    async def _drag_human_like(self, knob_box, distance: float) -> None:
+    async def _drag_slider_human_like(self, knob_box, target_offset_x: float) -> None:
+        """
+        Drag human-like dari automation_patterns.py (async wrapper).
+        """
         start_x = knob_box["x"] + knob_box["width"] / 2
         start_y = knob_box["y"] + knob_box["height"] / 2
-        distance = max(10.0, float(distance))
+        target_offset_x = max(10.0, float(target_offset_x))
 
         await self.page.mouse.move(start_x, start_y)
         await self.page.mouse.down()
-        await asyncio.sleep(random.uniform(0.06, 0.12))
 
-        fast_ratio = random.uniform(0.78, 0.85)
-        fast_dist = distance * fast_ratio
-        fast_steps = max(12, int(fast_dist / 6))
-        for i in range(1, fast_steps + 1):
-            t = i / fast_steps
-            eased = 1 - (1 - t) ** 2.2
-            await self.page.mouse.move(
-                start_x + fast_dist * eased,
-                start_y + random.uniform(-2.0, 2.0),
-                steps=1,
-            )
-            await asyncio.sleep(random.uniform(0.006, 0.014))
+        steps = DRAG_STEPS
+        for i in range(1, steps + 1):
+            progress = i / steps
+            eased = 1 - (1 - progress) ** 2
+            next_x = start_x + (target_offset_x * eased)
+            jitter_y = start_y + random.uniform(-DRAG_JITTER_Y, DRAG_JITTER_Y)
 
-        await asyncio.sleep(random.uniform(0.10, 0.22))
-        for _ in range(random.randint(1, 3)):
-            await self.page.mouse.move(
-                start_x + fast_dist + random.uniform(-1.5, 1.5),
-                start_y + random.uniform(-1.0, 1.0),
-                steps=1,
-            )
-            await asyncio.sleep(random.uniform(0.02, 0.05))
+            await self.page.mouse.move(next_x, jitter_y)
+            await asyncio.sleep(random.uniform(DRAG_DELAY_MIN, DRAG_DELAY_MAX))
 
-        remain = distance - fast_dist
-        fine_steps = max(8, int(remain / 2.0))
-        base_x = start_x + fast_dist
-        for i in range(1, fine_steps + 1):
-            t = i / fine_steps
-            x = base_x + remain * (1 - (1 - t) ** 2.5)
-            await self.page.mouse.move(
-                x, start_y + random.uniform(-0.8, 0.8), steps=1
-            )
-            await asyncio.sleep(random.uniform(0.025, 0.055))
-
-        back = random.uniform(1.0, 3.0)
-        await self.page.mouse.move(
-            start_x + distance - back, start_y, steps=1
-        )
-        await asyncio.sleep(random.uniform(0.04, 0.09))
-        await self.page.mouse.move(start_x + distance, start_y, steps=1)
-        await asyncio.sleep(random.uniform(0.03, 0.07))
-
+        await self.page.mouse.move(start_x + target_offset_x, start_y)
+        await asyncio.sleep(DRAG_FINAL_DELAY)
         await self.page.mouse.up()
+        logger.info("Drag slider selesai (target=%.1f px).", target_offset_x)

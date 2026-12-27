@@ -15,9 +15,6 @@ INFINIX_HOME_URL = os.getenv(
     "INFINIX_HOME_URL", "https://infinix-cloud.palm.tech/home"
 )
 
-# --- Temp mail ---
-TEMP_MAIL_URL = os.getenv("TEMP_MAIL_URL", "https://temp-mail.io")
-
 # --- Akun ---
 DEFAULT_PASSWORD = os.getenv("DEFAULT_PASSWORD", "Ndflasher@_")
 OUTPUT_FILE = BASE_DIR / os.getenv("OUTPUT_FILE", "accounts.csv")
