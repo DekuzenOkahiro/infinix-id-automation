@@ -25,8 +25,8 @@ if _KEY:
 # Model besar (lebih akurat, lebih lambat) → prioritas pertama
 # flash-lite → fallback jika model besar gagal
 _MODEL_CANDIDATES = [
-    os.getenv("GEMINI_MODEL", "gemini-4-hydrogen"),
-    "gemini-4-hydrogen",
+    os.getenv("GEMINI_MODEL", "gemini-3.8-flash"),
+    "gemini-3.8-flash",
 ]
 
 DARK_MEAN_THRESHOLD = 130
