@@ -2,12 +2,13 @@ import asyncio
 import logging
 import re
 import time
-from playwright.async_api import Page
+
+from playwright.async_api import Error, Page
 
 from .config import (
+    ELEMENT_TIMEOUT,
     EMAIL_POLL_INTERVAL,
     EMAIL_POLL_TIMEOUT,
-    ELEMENT_TIMEOUT,
     TEMP_MAIL_URL,
 )
 
@@ -42,15 +43,15 @@ class TempMailHelper:
                 if EMAIL_REGEX.fullmatch(val.strip()):
                     email = val.strip()
                     break
-            except Exception:
+            except Error:
                 try:
                     text = await loc.inner_text()
                     m = EMAIL_REGEX.search(text)
                     if m:
                         email = m.group(0)
                         break
-                except Exception:
-                    continue
+                except Error as exc:
+                    logger.debug("Gagal membaca teks dari selector %s: %s", sel, exc)
 
         if not email:
             body = await self.page.locator("body").inner_text()
