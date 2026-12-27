@@ -172,7 +172,7 @@ GOOGLE_API_KEY=your_gemini_api_key_here
 GEMINI_MODEL=gemini-3.5-flash-lite
 
 # --- Disediakan di template (belum dipakai di kode saat ini) ---
-TEMP_MAIL_URL=[https://temp-mail.io](https://temp-mail.io)
+TEMP_MAIL_URL=[https://tempmail.plus](https://tempmail.plus)
 OPENAI_API_KEY=
 ```
 
