@@ -1,6 +1,6 @@
+import asyncio
 import logging
-
-from playwright.async_api import Error, Page, async_playwright
+from playwright.async_api import Page, async_playwright
 
 from .captcha import SliderCaptchaSolver
 from .config import (
@@ -23,7 +23,11 @@ class InfinixBot:
         async with async_playwright() as p:
             browser = await p.chromium.launch(
                 headless=HEADLESS,
-                args=["--start-maximized"],
+                args=[
+                    "--no-sandbox",
+                    "--disable-dev-shm-usage",
+                    "--disable-gpu",
+                ],
             )
             context = await browser.new_context(
                 viewport={"width": 1366, "height": 768},
@@ -39,33 +43,24 @@ class InfinixBot:
                 await browser.close()
 
     async def _register_single(self, context) -> None:
-        # 1. Temp mail
         temp_page = await context.new_page()
         temp_mail = TempMailHelper(temp_page)
         email = await temp_mail.open_and_get_email()
 
-        # 2. Halaman registrasi Infinix
         register_page = await context.new_page()
         await self._open_register_page(register_page)
         await self._fill_email_and_get_code(register_page, email)
 
-        # 3. CAPTCHA
         solver = SliderCaptchaSolver(register_page)
-        captcha_ok = await solver.solve(allow_manual_fallback=True)
+        captcha_ok = await solver.solve()
         if not captcha_ok:
             save_account(email, DEFAULT_PASSWORD, "FAILED_CAPTCHA", OUTPUT_FILE)
             raise RuntimeError("CAPTCHA gagal diselesaikan")
 
-        # 4. Tunggu OTP di tab temp mail
         otp = await temp_mail.wait_for_otp()
-
-        # 5. Isi OTP & setujui agreement
         await self._submit_otp_and_confirm(register_page, otp)
-
-        # 6. Atur password
         await self._set_default_password(register_page)
 
-        # 7. Simpan
         save_account(email, DEFAULT_PASSWORD, "SUCCESS", OUTPUT_FILE)
         logger.info("Akun %s berhasil diregistrasi dan password diset.", email)
 
@@ -108,16 +103,14 @@ class InfinixBot:
         await submit_btn.click()
         logger.info("Form registrasi dengan OTP dikirim.")
 
-        # Pop-up User Agreement & Privacy Policy
         try:
             confirm_btn = page.get_by_role("button", name="CONFIRM").first
             await confirm_btn.wait_for(state="visible", timeout=10_000)
             await confirm_btn.click()
             logger.info("User Agreement & Privacy Policy dikonfirmasi.")
-        except Error:
+        except Exception:
             logger.info("Pop-up agreement tidak muncul, lanjut ke dashboard.")
 
-        # Tunggu redirect ke halaman home
         await page.wait_for_url("**/home**", timeout=20_000)
         logger.info("Berhasil masuk ke dashboard Infinix Cloud.")
 
@@ -136,7 +129,6 @@ class InfinixBot:
         await set_pwd_btn.click()
         logger.info("Tombol Set password diklik.")
 
-        # Modal password
         await page.wait_for_selector('text="Set password"', timeout=ELEMENT_TIMEOUT)
         pwd_inputs = page.locator('input[type="password"]')
         await pwd_inputs.first.wait_for(state="visible", timeout=ELEMENT_TIMEOUT)
