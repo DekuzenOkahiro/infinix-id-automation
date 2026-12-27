@@ -132,10 +132,10 @@ Setiap percobaan (maksimal `SLIDER_MAX_ATTEMPTS = 8`):
 
 ```bash
 # 1. Clone repository
-git clone [https://github.com/DekuzenOkahiro/infinix-id-automation.git](https://github.com/DekuzenOkahiro/infinix-id-automation.git)
+git clone https://github.com/DekuzenOkahiro/infinix-id-automation.git
 cd infinix-id-automation
 
-# 2. Buat & aktifkan virtual environment (disarankan)
+# 2. Buat & aktifkan virtual environment
 python3 -m venv .venv
 source .venv/bin/activate
 
@@ -143,11 +143,8 @@ source .venv/bin/activate
 pip install --upgrade pip
 pip install -r requirements.txt
 
-# 4. Install browser Chromium untuk Playwright
-playwright install chromium
-
-# Khusus VPS Ubuntu/Debian (library sistem Chromium untuk headless)
-playwright install-deps chromium
+# 4. Install Chromium + system dependencies (satu perintah)
+playwright install --with-deps chromium
 ```
 
 *(Catatan: `src/temp_mail.py` dan `src/ai_utils.py` meng-import `httpx`, yang ikut ter-install secara otomatis melalui dependency turunan `google-genai` / `openai`. Jika memakai environment minimal, pastikan `httpx` tersedia.)*
